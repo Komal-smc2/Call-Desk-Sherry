@@ -1,0 +1,16 @@
+services:
+  calldesk:
+    build: .
+    container_name: calldesk
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - PORT=3000
+      - DB_PATH=/app/data/calldesk.db
+      # set to "true" once the site is served over HTTPS
+      - COOKIE_SECURE=false
+    volumes:
+      - ./data:/app/data

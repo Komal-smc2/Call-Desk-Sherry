@@ -1,0 +1,32 @@
+# Render Blueprint for CallDesk. See DEPLOY.md.
+# Render reads this file when you choose New > Blueprint and pick this repository.
+services:
+  - type: web
+    name: calldesk
+    runtime: node
+    plan: starter            # a paid plan is needed for the persistent disk below
+    region: singapore        # closest Render region to India; change if your team is elsewhere
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:
+      name: calldesk-data
+      mountPath: /var/data   # the SQLite database lives here and survives deploys
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DB_PATH
+        value: /var/data/calldesk.db
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: SESSION_DAYS
+        value: "30"
+      # Render asks you for these when you create the Blueprint
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        sync: false
