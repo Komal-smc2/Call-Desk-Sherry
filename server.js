@@ -26,27 +26,38 @@ const now = () => new Date().toISOString();
 const str = (v, max) => String(v ?? "").trim().slice(0, max);
 const isDate = v => /^\d{4}-\d{2}-\d{2}$/.test(v);
 const oneOf = (v, list) => (list.includes(v) ? v : "");
-// Express 4 does not catch errors from async handlers, so wrap them
+// async route handlers: send any database error to the error handler instead of crashing
 const h = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 const app = express();
+let rc = null; // RingCentral module, set up below
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "25mb" }));
 app.use(cookieParser());
+const CSP = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data:", "media-src 'self'", "connect-src 'self'",
+  "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'self'",
+].join("; ");
 app.use((req, res, next) => {
   res.set("X-Content-Type-Options", "nosniff");
   res.set("X-Frame-Options", "SAMEORIGIN");
   res.set("Referrer-Policy", "same-origin");
+  res.set("Content-Security-Policy", CSP);
+  res.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (COOKIE_SECURE) res.set("Strict-Transport-Security", "max-age=15552000");
+  if (req.path.startsWith("/api/")) res.set("Cache-Control", "no-store");
   next();
 });
 
 /* ---------- auth ---------- */
-const userByEmail = email => db.get("SELECT * FROM users WHERE email = ?", [email]);
-const userById = uid => db.get("SELECT * FROM users WHERE id = ?", [uid]);
-const countManagers = async () => (await db.get("SELECT COUNT(*)::int AS n FROM users WHERE role = 'manager' AND active = 1")).n;
-const countUsers = async () => (await db.get("SELECT COUNT(*)::int AS n FROM users")).n;
-const publicUser = u => ({ id: u.id, name: u.name, username: u.email, email: u.email, role: u.role, active: !!u.active, createdAt: u.created_at, lastActive: u.last_active });
+const userByEmail = e => db.get("SELECT * FROM users WHERE email = ?", [e]);
+const userById = i => db.get("SELECT * FROM users WHERE id = ?", [i]);
+const countUsers = async () => (await db.get("SELECT COUNT(*) AS n FROM users")).n;
+const countManagers = async () => (await db.get("SELECT COUNT(*) AS n FROM users WHERE role = 'manager' AND active = 1")).n;
+const touch = uid => db.run("UPDATE users SET last_active = ? WHERE id = ?", [now(), uid]);
+const publicUser = u => ({ id: u.id, name: u.name, username: u.email, email: u.email, role: u.role, active: !!u.active, createdAt: u.created_at, lastActive: u.last_active, rcExtensionId: u.rc_extension_id || "" });
 
 async function startSession(res, user) {
   const token = crypto.randomBytes(32).toString("base64url");
@@ -58,14 +69,12 @@ async function startSession(res, user) {
 const lastTouch = new Map();
 const auth = h(async (req, res, next) => {
   const token = req.cookies[COOKIE];
-  const u = token && await db.get("SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?", [token, now()]);
+  const s = token && await db.get("SELECT * FROM sessions WHERE token = ? AND expires_at > ?", [token, now()]);
+  const u = s && await userById(s.user_id);
   if (!u || !u.active) return res.status(401).json({ error: "Please sign in." });
   req.user = u;
   const t = Date.now();
-  if (t - (lastTouch.get(u.id) || 0) > 60000) {
-    lastTouch.set(u.id, t);
-    db.run("UPDATE users SET last_active = ? WHERE id = ?", [now(), u.id]).catch(() => {});
-  }
+  if (t - (lastTouch.get(u.id) || 0) > 60000) { lastTouch.set(u.id, t); touch(u.id).catch(() => {}); }
   next();
 });
 const managerOnly = (req, res, next) => (req.user.role === "manager" ? next() : res.status(403).json({ error: "Admins only." }));
@@ -77,20 +86,21 @@ const cleanLogin = v => str(v, 120).toLowerCase();
 
 // simple login throttle: 10 failed attempts per username+IP per 15 minutes
 const fails = new Map();
+setInterval(() => { const cut = Date.now() - 15 * 60000; for (const [k, v] of fails) if (v.t < cut) fails.delete(k); }, 5 * 60000).unref();
 const failKey = req => (req.ip || "") + "|" + String(req.body?.username || req.body?.email || "").toLowerCase();
 
 app.post("/api/auth/login", h(async (req, res) => {
   const key = failKey(req), f = fails.get(key);
   if (f && f.n >= 10 && Date.now() - f.t < 15 * 60000) return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes." });
   const u = await userByEmail(cleanLogin(req.body.username ?? req.body.email));
-  if (!u || !bcrypt.compareSync(String(req.body.password || ""), u.pass_hash)) {
+  if (!u || !(await bcrypt.compare(String(req.body.password || ""), u.pass_hash))) {
     fails.set(key, { n: (f && Date.now() - f.t < 15 * 60000 ? f.n : 0) + 1, t: Date.now() });
     return res.status(401).json({ error: "Wrong username or password." });
   }
   if (!u.active) return res.status(403).json({ error: "This account is switched off. Ask your admin." });
   fails.delete(key);
   await startSession(res, u);
-  await db.run("UPDATE users SET last_active = ? WHERE id = ?", [now(), u.id]);
+  await touch(u.id);
   res.json({ user: publicUser(u) });
 }));
 app.post("/api/auth/logout", h(async (req, res) => {
@@ -108,9 +118,9 @@ app.patch("/api/me", auth, h(async (req, res) => {
 }));
 app.post("/api/auth/password", auth, h(async (req, res) => {
   const cur = String(req.body.current || ""), nx = String(req.body.next || "");
-  if (!bcrypt.compareSync(cur, req.user.pass_hash)) return res.status(400).json({ error: "Your current password is wrong." });
+  if (!(await bcrypt.compare(cur, req.user.pass_hash))) return res.status(400).json({ error: "Your current password is wrong." });
   if (nx.length < 8) return res.status(400).json({ error: "New password must be at least 8 characters." });
-  await db.run("UPDATE users SET pass_hash = ? WHERE id = ?", [bcrypt.hashSync(nx, 10), req.user.id]);
+  await db.run("UPDATE users SET pass_hash = ? WHERE id = ?", [await bcrypt.hash(nx, 10), req.user.id]);
   await db.run("DELETE FROM sessions WHERE user_id = ? AND token != ?", [req.user.id, req.cookies[COOKIE]]);
   res.json({ ok: true });
 }));
@@ -120,7 +130,7 @@ const getSettings = async () => {
   const s = Object.fromEntries((await db.all("SELECT key, value FROM settings")).map(r => [r.key, r.value]));
   return { target: Number(s.target) || 40, roleLabel: s.roleLabel || "Salesperson", roleLabelPlural: s.roleLabelPlural || "Salespeople" };
 };
-const putSetting = (k, v) => db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [k, String(v)]);
+const putSetting = (k, v) => db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [k, String(v)]);
 app.get("/api/settings", auth, h(async (req, res) => res.json(await getSettings())));
 app.put("/api/settings", auth, managerOnly, h(async (req, res) => {
   const b = req.body || {};
@@ -135,36 +145,34 @@ app.put("/api/settings", auth, managerOnly, h(async (req, res) => {
 }));
 
 /* ---------- contacts ---------- */
+async function loadContacts(userIds, onlyId) {
+  if (!userIds.length) return [];
+  const ph = userIds.map(() => "?").join(",");
+  const rows = onlyId ? await db.all("SELECT * FROM contacts WHERE id = ?", [onlyId])
+    : await db.all(`SELECT * FROM contacts WHERE user_id IN (${ph}) ORDER BY file_id, row`, userIds);
+  const calls = onlyId ? await db.all("SELECT * FROM calls WHERE contact_id = ? ORDER BY at", [onlyId])
+    : await db.all(`SELECT * FROM calls WHERE user_id IN (${ph}) ORDER BY at`, userIds);
+  const byC = new Map();
+  for (const c of calls) {
+    if (!byC.has(c.contact_id)) byC.set(c.contact_id, []);
+    byC.get(c.contact_id).push({ id: c.id, s: c.s, w: c.w, i: c.i, x: c.x, req: c.req, v: c.v, obj: c.obj, n: c.n, f: c.f, at: c.at, by: c.user_id });
+  }
+  const recs = rc ? await rc.recordingsFor(userIds, onlyId) : new Map();
+  return rows.map(r => ({ ...shapeContact(r, byC.get(r.id) || []), recs: recs.get(r.id) || [] }));
+}
 function shapeContact(r, calls) {
   let extra = {};
   try { extra = JSON.parse(r.extra || "{}"); } catch (e) {}
   return { id: r.id, owner: r.user_id, file: r.file_id, row: r.row, name: r.name, company: r.company, phone: r.phone, city: r.city, extra,
-    attempts: r.attempts, interest: r.interest, next: r.next, followUp: r.follow_up, value: r.value, objection: r.objection,
+    priority: !!r.priority, attempts: r.attempts, interest: r.interest, next: r.next, followUp: r.follow_up, value: r.value, objection: r.objection,
     createdAt: r.created_at, calls, last: calls[calls.length - 1] || null };
 }
-const shapeCall = c => ({ s: c.s, w: c.w, i: c.i, x: c.x, req: c.req, v: c.v, obj: c.obj, n: c.n, f: c.f, at: c.at, by: c.user_id });
-async function loadContacts(userIds) {
+async function loadFiles(userIds) {
   if (!userIds.length) return [];
-  const rows = await db.all('SELECT * FROM contacts WHERE user_id = ANY(?) ORDER BY file_id, "row"', [userIds]);
-  const calls = await db.all("SELECT * FROM calls WHERE user_id = ANY(?) ORDER BY at", [userIds]);
-  const byC = new Map();
-  for (const c of calls) {
-    if (!byC.has(c.contact_id)) byC.set(c.contact_id, []);
-    byC.get(c.contact_id).push(shapeCall(c));
-  }
-  return rows.map(r => shapeContact(r, byC.get(r.id) || []));
+  const ph = userIds.map(() => "?").join(",");
+  return (await db.all(`SELECT * FROM files WHERE user_id IN (${ph}) ORDER BY created_at DESC`, userIds))
+    .map(f => ({ id: f.id, owner: f.user_id, name: f.name, campaign: f.campaign || f.name, count: f.count, at: f.created_at }));
 }
-async function loadContact(contactId) {
-  const r = await db.get("SELECT * FROM contacts WHERE id = ?", [contactId]);
-  if (!r) return null;
-  const calls = await db.all("SELECT * FROM calls WHERE contact_id = ? ORDER BY at", [contactId]);
-  return shapeContact(r, calls.map(shapeCall));
-}
-const loadFiles = async userIds => {
-  if (!userIds.length) return [];
-  return (await db.all("SELECT * FROM files WHERE user_id = ANY(?) ORDER BY created_at DESC", [userIds]))
-    .map(f => ({ id: f.id, owner: f.user_id, name: f.name, count: f.count, at: f.created_at }));
-};
 // whose data a request may read: salespeople their own, managers anyone's via ?intern=  (role "intern" = salesperson)
 async function targetUser(req, res) {
   if (req.user.role === "manager" && req.query.intern) {
@@ -180,25 +188,39 @@ app.get("/api/files", auth, h(async (req, res) => { const uid = await targetUser
 
 app.post("/api/files", auth, h(async (req, res) => {
   const name = str(req.body.name, 120) || "Contacts";
+  const campaign = str(req.body.campaign, 120) || name;
   const rows = Array.isArray(req.body.rows) ? req.body.rows.slice(0, 20000) : [];
   if (!rows.length) return res.status(400).json({ error: "The file has no rows." });
   const fid = id(), t = now();
-  // build all contact rows first
-  const items = rows.map((r, i) => {
+  const values = rows.map((r, i) => {
     const extra = {};
     if (r && typeof r.extra === "object") for (const [k, v] of Object.entries(r.extra).slice(0, 60)) { const val = str(v, 500); if (val) extra[str(k, 80)] = val; }
-    return [id(), req.user.id, fid, i, str(r?.name, 200), str(r?.company, 200), str(r?.phone, 60), str(r?.city, 120), JSON.stringify(extra), t];
+    return [id(), req.user.id, fid, i, str(r?.name, 200), str(r?.company, 200), str(r?.phone, 60), str(r?.city, 120), JSON.stringify(extra), r?.priority === true ? 1 : 0, t];
   });
   await db.tx(async tx => {
-    await tx.run('INSERT INTO files (id,user_id,name,"count",created_at) VALUES (?,?,?,?,?)', [fid, req.user.id, name, rows.length, t]);
-    // insert in chunks of 500 rows (one round trip per chunk instead of one per contact)
-    for (let i = 0; i < items.length; i += 500) {
-      const chunk = items.slice(i, i + 500);
-      const ph = chunk.map(() => "(?,?,?,?,?,?,?,?,?,?)").join(",");
-      await tx.run(`INSERT INTO contacts (id,user_id,file_id,"row",name,company,phone,city,extra,created_at) VALUES ${ph}`, chunk.flat());
-    }
+    await tx.run("INSERT INTO files (id,user_id,name,campaign,count,created_at) VALUES (?,?,?,?,?,?)", [fid, req.user.id, name, campaign, rows.length, t]);
+    await db.insertMany("contacts", ["id", "user_id", "file_id", "row", "name", "company", "phone", "city", "extra", "priority", "created_at"], values, tx);
   });
-  res.json({ file: { id: fid, name, count: rows.length, at: t }, added: rows.length });
+  res.json({ file: { id: fid, name, campaign, count: rows.length, at: t }, added: rows.length });
+}));
+
+// rename a file's campaign (its owner, or an admin)
+app.patch("/api/files/:id", auth, h(async (req, res) => {
+  const f = await db.get("SELECT * FROM files WHERE id = ?", [req.params.id]);
+  if (!f || (f.user_id !== req.user.id && req.user.role !== "manager")) return res.status(404).json({ error: "File not found." });
+  const campaign = str(req.body?.campaign, 120);
+  if (!campaign) return res.status(400).json({ error: "Enter a campaign name." });
+  await db.run("UPDATE files SET campaign = ? WHERE id = ?", [campaign, f.id]);
+  res.json({ ok: true, campaign });
+}));
+
+// mark or unmark a contact as high priority (its owner, or an admin)
+app.patch("/api/contacts/:id", auth, h(async (req, res) => {
+  const c = await db.get("SELECT * FROM contacts WHERE id = ?", [req.params.id]);
+  if (!c || (c.user_id !== req.user.id && req.user.role !== "manager")) return res.status(404).json({ error: "Contact not found." });
+  if (typeof req.body?.priority !== "boolean") return res.status(400).json({ error: "Nothing to change." });
+  await db.run("UPDATE contacts SET priority = ? WHERE id = ?", [req.body.priority ? 1 : 0, c.id]);
+  res.json({ contact: (await loadContacts([c.user_id], c.id))[0] });
 }));
 
 app.delete("/api/files/:id", auth, h(async (req, res) => {
@@ -213,7 +235,7 @@ app.delete("/api/contacts/:id", auth, h(async (req, res) => {
   if (!c || (c.user_id !== req.user.id && req.user.role !== "manager")) return res.status(404).json({ error: "Contact not found." });
   await db.tx(async tx => {
     await tx.run("DELETE FROM contacts WHERE id = ?", [c.id]); // its calls go with it
-    await tx.run('UPDATE files SET "count" = (SELECT COUNT(*)::int FROM contacts WHERE file_id = ?) WHERE id = ?', [c.file_id, c.file_id]);
+    await tx.run("UPDATE files SET count = (SELECT COUNT(*) FROM contacts WHERE file_id = ?) WHERE id = ?", [c.file_id, c.file_id]);
   });
   res.json({ ok: true });
 }));
@@ -236,10 +258,12 @@ app.post("/api/contacts/:id/calls", auth, h(async (req, res) => {
   await db.tx(async tx => {
     await tx.run("INSERT INTO calls (id,contact_id,user_id,s,w,i,x,req,v,obj,n,f,at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
       [call.id, call.contact_id, call.user_id, call.s, call.w, call.i, call.x, call.req, call.v, call.obj, call.n, call.f, call.at]);
+    // attempts is counted by the database, so two quick saves can't overwrite each other's count
     await tx.run("UPDATE contacts SET attempts = attempts + 1, follow_up = ?, interest = ?, next = ?, value = ?, objection = ? WHERE id = ?",
       [call.f, call.i || c.interest, call.x || (s === "Wrong number" ? "" : c.next), call.v || c.value, call.obj || c.objection, c.id]);
   });
-  res.json({ contact: await loadContact(c.id) });
+  if (rc) await rc.onCallLogged(call).catch(e => console.error("[ringcentral] link after call:", e.message));
+  res.json({ contact: (await loadContacts([req.user.id], c.id))[0] });
 }));
 
 /* ---------- manager: team ---------- */
@@ -258,7 +282,7 @@ app.post("/api/users", auth, managerOnly, h(async (req, res) => {
   if (pw.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters." });
   if (await userByEmail(email)) return res.status(400).json({ error: "That username is already taken." });
   const uid = id();
-  await db.run("INSERT INTO users (id,name,email,pass_hash,role,created_at) VALUES (?,?,?,?,?,?)", [uid, name, email, bcrypt.hashSync(pw, 10), role, now()]);
+  await db.run("INSERT INTO users (id,name,email,pass_hash,role,created_at) VALUES (?,?,?,?,?,?)", [uid, name, email, await bcrypt.hash(pw, 10), role, now()]);
   res.json({ user: publicUser(await userById(uid)) });
 }));
 app.patch("/api/users/:id", auth, managerOnly, h(async (req, res) => {
@@ -267,14 +291,14 @@ app.patch("/api/users/:id", auth, managerOnly, h(async (req, res) => {
   const b = req.body || {};
   if (b.active === false && u.id === req.user.id) return res.status(400).json({ error: "You can't switch off your own account." });
   if (b.active === false && u.role === "manager" && (await countManagers()) <= 1) return res.status(400).json({ error: "Keep at least one active admin." });
+  if (b.password !== undefined && String(b.password).length < 8) return res.status(400).json({ error: "Password must be at least 8 characters." });
   if (b.name !== undefined) { const n = str(b.name, 80); if (n) await db.run("UPDATE users SET name = ? WHERE id = ?", [n, u.id]); }
   if (b.active !== undefined) {
     await db.run("UPDATE users SET active = ? WHERE id = ?", [b.active ? 1 : 0, u.id]);
     if (!b.active) await db.run("DELETE FROM sessions WHERE user_id = ?", [u.id]);
   }
   if (b.password !== undefined) {
-    if (String(b.password).length < 8) return res.status(400).json({ error: "Password must be at least 8 characters." });
-    await db.run("UPDATE users SET pass_hash = ? WHERE id = ?", [bcrypt.hashSync(String(b.password), 10), u.id]);
+    await db.run("UPDATE users SET pass_hash = ? WHERE id = ?", [await bcrypt.hash(String(b.password), 10), u.id]);
     await db.run("DELETE FROM sessions WHERE user_id = ?", [u.id]);
   }
   res.json({ user: publicUser(await userById(u.id)) });
@@ -293,32 +317,39 @@ app.get("/api/export", auth, h(async (req, res) => {
   const uid = await targetUser(req, res); if (!uid) return;
   const owner = await userById(uid);
   const cell = v => { let s = String(v ?? ""); if (/^[=+\-@]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const head = ["Name", "Company", "Phone", "City", "Status", "Interest", "Next step", "Expected value", "Follow-up", "Calls", "Last call", "Last note", (await getSettings()).roleLabel];
+  const campaignOf = new Map((await loadFiles([uid])).map(f => [f.id, f.campaign]));
+  const head = ["Campaign", "Priority", "Name", "Company", "Phone", "City", "Status", "Interest", "Next step", "Expected value", "Follow-up", "Calls", "Last call", "Last note", (await getSettings()).roleLabel];
   const lines = [head.join(",")];
   for (const c of await loadContacts([uid])) {
     const l = c.last;
     const status = !c.attempts ? "Not called" : l.s === "Connected" ? (c.next || "Connected") : l.s;
-    lines.push([c.name, c.company, c.phone, c.city, status, c.interest, c.next, c.value || "", c.followUp, c.attempts, l ? l.at : "", l ? l.n : "", owner.name].map(cell).join(","));
+    lines.push([campaignOf.get(c.file) || "", c.priority ? "High" : "", c.name, c.company, c.phone, c.city, status, c.interest, c.next, c.value || "", c.followUp, c.attempts, l ? l.at : "", l ? l.n : "", owner.name].map(cell).join(","));
   }
   const fname = `calldesk-${owner.name.replace(/[^\w]+/g, "-").toLowerCase()}-${new Date().toISOString().slice(0, 10)}.csv`;
   res.set("Content-Type", "text/csv; charset=utf-8");
   res.set("Content-Disposition", `attachment; filename="${fname}"`);
-  res.send("\ufeff" + lines.join("\r\n"));
+  res.send("﻿" + lines.join("\r\n"));
 }));
+
+/* ---------- RingCentral recordings + AI transcripts (optional) ---------- */
+rc = require("./src/ringcentral")({ app, db, auth, managerOnly, h, dataDir: db.path ? path.dirname(db.path) : path.join(__dirname, "data") });
+app.get("/api/features", auth, (req, res) => res.json({ ringcentral: rc.enabled() }));
 
 /* ---------- health check (Render pings this) ---------- */
 app.get("/healthz", async (req, res) => {
-  try { await db.get("SELECT 1"); res.json({ ok: true }); }
-  catch (e) { res.status(500).json({ ok: false }); }
+  try { await db.get("SELECT 1 AS ok"); res.json({ ok: true, db: db.kind }); }
+  catch (e) { res.status(503).json({ ok: false, error: "database unreachable" }); }
 });
 
-/* ---------- backup download (admins): all data as one JSON file ---------- */
+/* ---------- backup download (admins) ----------
+ * One JSON file with every table except sign-in sessions. Works the same on Supabase and on the local file,
+ * and scripts/restore.js loads it into an empty database of either kind. */
 app.get("/api/backup", auth, managerOnly, h(async (req, res) => {
-  const data = { app: "calldesk", exportedAt: now(), tables: {} };
-  for (const t of ["users", "files", "contacts", "calls", "settings"]) data.tables[t] = await db.all(`SELECT * FROM ${t}`);
-  res.set("Content-Type", "application/json; charset=utf-8");
+  const out = { app: "CallDesk", format: 1, exportedAt: now(), from: db.kind, tables: {} };
+  for (const t of ["users", "settings", "files", "contacts", "calls", "rc_calls"]) out.tables[t] = await db.all(`SELECT * FROM ${t}`);
+  res.set("Content-Type", "application/json");
   res.set("Content-Disposition", `attachment; filename="calldesk-backup-${new Date().toISOString().slice(0, 10)}.json"`);
-  res.send(JSON.stringify(data));
+  res.send(JSON.stringify(out));
 }));
 
 /* ---------- static app ---------- */
@@ -326,43 +357,64 @@ app.use("/vendor", express.static(path.join(__dirname, "node_modules", "xlsx", "
 app.use(express.static(path.join(__dirname, "public"), { index: "index.html" }));
 app.use("/api", (req, res) => res.status(404).json({ error: "Not found." }));
 app.get("*", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
-app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: "Something went wrong on the server." }); });
+app.use((err, req, res, next) => {
+  if (err.type === "entity.parse.failed") return res.status(400).json({ error: "The request wasn't valid JSON." });
+  if (err.type === "entity.too.large") return res.status(413).json({ error: "That file is too large to import in one go. Split it into smaller files." });
+  console.error(err);
+  if (res.headersSent) return;
+  const dbDown = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P03", "53300"].includes(err.code) || /timeout|terminat|connection/i.test(err.message || "");
+  if (dbDown) return res.status(503).json({ error: "Can't reach the database right now. Please try again in a minute." });
+  res.status(500).json({ error: "Something went wrong on the server. Please try again." });
+});
 
-/* ---------- first admin from .env ---------- */
+/* ---------- first admin from settings ---------- */
 async function seedAdmin() {
   const user = cleanLogin(process.env.ADMIN_USERNAME), pw = String(process.env.ADMIN_PASSWORD || "");
   const name = str(process.env.ADMIN_NAME, 80) || "Admin";
   if (!user || !pw) {
-    if ((await countUsers()) === 0) console.warn("No users yet. Set ADMIN_USERNAME and ADMIN_PASSWORD in .env and restart to create the first admin.");
+    if ((await countUsers()) === 0) console.warn("No users yet. Set ADMIN_USERNAME and ADMIN_PASSWORD and restart to create the first admin.");
     return;
   }
   if (!LOGIN_RE.test(user)) return console.error("ADMIN_USERNAME must be 3+ characters: letters, numbers, . _ - @ only.");
   if (pw.length < 8) return console.error("ADMIN_PASSWORD must be at least 8 characters. Admin not created.");
+  if (pw === "change-this-password") console.warn("WARNING: ADMIN_PASSWORD is still the example value from .env.example. Change it before anyone else can reach this server.");
   const existing = await userByEmail(user);
   if (!existing) {
-    await db.run("INSERT INTO users (id,name,email,pass_hash,role,created_at) VALUES (?,?,?,?,?,?)", [id(), name, user, bcrypt.hashSync(pw, 10), "manager", now()]);
+    await db.run("INSERT INTO users (id,name,email,pass_hash,role,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING", [id(), name, user, await bcrypt.hash(pw, 10), "manager", now()]);
     console.log(`Created admin "${user}" from ADMIN_USERNAME / ADMIN_PASSWORD`);
   } else if (process.env.ADMIN_RESET_PASSWORD === "true") {
-    await db.run("UPDATE users SET pass_hash = ?, role = 'manager', active = 1 WHERE id = ?", [bcrypt.hashSync(pw, 10), existing.id]);
+    await db.run("UPDATE users SET pass_hash = ?, role = 'manager', active = 1 WHERE id = ?", [await bcrypt.hash(pw, 10), existing.id]);
     await db.run("DELETE FROM sessions WHERE user_id = ?", [existing.id]);
     console.log(`Reset password for admin "${user}" from ADMIN_PASSWORD. Set ADMIN_RESET_PASSWORD back to false.`);
   }
 }
 
-(async function main() {
-  await db.init();
+/* ---------- start ---------- */
+let server;
+(async () => {
+  try { await db.init(); }
+  catch (e) {
+    console.error(`Can't open the database (${db.kind} at ${db.where}): ${e.message}`);
+    if (db.kind === "postgres") console.error("Check DATABASE_URL: use Supabase's \"Session pooler\" connection string (port 5432) with your database password filled in. See DEPLOY.md.");
+    process.exit(1);
+  }
+  console.log(`Database: ${db.kind === "postgres" ? "PostgreSQL at " + db.where : "local file " + db.where}`);
+  if (ON_RENDER && db.kind === "sqlite") {
+    console.warn("WARNING: no DATABASE_URL set, so data is in a local file that Render deletes on every deploy or restart. Add your Supabase DATABASE_URL (see DEPLOY.md).");
+  }
   await seedAdmin();
-  const server = app.listen(PORT, "0.0.0.0", () => console.log(`CallDesk running on port ${PORT}${ON_RENDER ? " (Render)" : ""} (database: Supabase/Postgres)`));
-
+  rc.start();
   // clear expired sessions once an hour
   setInterval(() => db.run("DELETE FROM sessions WHERE expires_at <= ?", [now()]).catch(() => {}), 3600e3).unref();
+  server = app.listen(PORT, "0.0.0.0", () => console.log(`CallDesk running on port ${PORT}${ON_RENDER ? " (Render)" : ""}`));
+})();
 
-  // clean shutdown: Render sends SIGTERM before each deploy/restart
-  function shutdown(sig) {
-    console.log(`${sig} received, shutting down`);
-    server.close(async () => { try { await db.close(); } catch (e) {} process.exit(0); });
-    setTimeout(() => process.exit(0), 8000).unref();
-  }
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
-})().catch(e => { console.error("Startup failed:", e.message); process.exit(1); });
+// clean shutdown: Render sends SIGTERM before each deploy/restart
+function shutdown(sig) {
+  console.log(`${sig} received, shutting down`);
+  const done = async () => { try { await db.close(); } catch (e) {} process.exit(0); };
+  if (server) server.close(done); else done();
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
