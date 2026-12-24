@@ -1,32 +1,50 @@
-# Render Blueprint for CallDesk. See DEPLOY.md.
+# Render Blueprint for CallDesk (Render runs the app, Supabase keeps the data). See DEPLOY.md.
 # Render reads this file when you choose New > Blueprint and pick this repository.
 services:
   - type: web
     name: calldesk
     runtime: node
-    plan: starter            # a paid plan is needed for the persistent disk below
-    region: singapore        # closest Render region to India; change if your team is elsewhere
+    # starter = always on, so RingCentral is checked every few minutes and nobody waits for a cold start.
+    # "free" also works (the data is safe in Supabase), but the app sleeps after 15 idle minutes:
+    # the first visit then takes up to a minute, and RingCentral isn't checked while it sleeps.
+    plan: starter
+    region: singapore        # pick the same region as your Supabase project (Singapore = ap-southeast-1)
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /healthz
-    autoDeploy: true
-    disk:
-      name: calldesk-data
-      mountPath: /var/data   # the SQLite database lives here and survives deploys
-      sizeGB: 1
+    autoDeployTrigger: commit   # redeploy on every push to the branch
     envVars:
       - key: NODE_VERSION
         value: "20"
-      - key: DB_PATH
-        value: /var/data/calldesk.db
       - key: COOKIE_SECURE
         value: "true"
       - key: SESSION_DAYS
         value: "30"
-      # Render asks you for these when you create the Blueprint
+      # Supabase: Project > Connect > "Session pooler" connection string, with your database password filled in
+      - key: DATABASE_URL
+        sync: false
+      # First admin (created once, on the first start)
       - key: ADMIN_USERNAME
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
       - key: ADMIN_NAME
         sync: false
+      # RingCentral recordings + transcripts (see RINGCENTRAL.md). Leave empty to add later.
+      - key: RC_CLIENT_ID
+        sync: false
+      - key: RC_CLIENT_SECRET
+        sync: false
+      - key: RC_JWT
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      # Backup AI (optional): Cloudflare Workers AI
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_API_TOKEN
+        sync: false
+      - key: RC_POLL_MINUTES
+        value: "5"
+      - key: RC_MIN_SECONDS
+        value: "20"

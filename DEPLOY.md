@@ -36,7 +36,7 @@ You can add RingCentral later. Everything else works without it.
 
 On your computer, in the `calldesk` folder:
 
-- [ ] `npm install` then **`npm test`** ends with `PASSED: 77 passed, 0 failed`
+- [ ] `npm install` then **`npm test`** ends with `PASSED: 78 passed, 0 failed`
 - [ ] You've chosen a strong admin password, **not** `change-this-password`
 - [ ] `git status` doesn't list `.env` or anything in `data/` (the included `.gitignore` handles this)
 - [ ] `package-lock.json` is included (Render's `npm ci` needs it)
@@ -175,7 +175,7 @@ Then:
 2. In Render, run **Manual Deploy → Deploy latest commit**. After the deploy, sign in again: the salesperson is still there. That confirms the data lives in Supabase.
 3. In Supabase's **Table Editor**, the CallDesk tables show **RLS enabled**. CallDesk switches this on so Supabase's public data API can't read anything. That's expected; you don't need to add any policies.
 
-If the logs say `WARNING: no DATABASE_URL set`, the app is using a temporary file that Render deletes on every deploy. Add `DATABASE_URL` under **Environment**.
+If the logs say `DATABASE_URL is not set` and `Exited with status 1`, the app stopped on purpose so it never saves data to a temporary file that Render deletes. Add `DATABASE_URL` under **Environment** (exact name, no spaces, value not empty), then **Save, rebuild and deploy**.
 
 ---
 
@@ -289,7 +289,8 @@ Render → **Environment**. Saving triggers a redeploy.
 | `password authentication failed` | Wrong database password in `DATABASE_URL`, or `[YOUR-PASSWORD]` still has its brackets. Reset the password under Supabase **Project Settings → Database** if needed, and update `DATABASE_URL` |
 | `Tenant or user not found` | The username in the string must be `postgres.<project-ref>` for the pooler. Copy the Session pooler string again rather than editing a direct one |
 | `DATABASE_URL isn't a valid connection string` | Your password has symbols like `@ # / ? %`. Reset it to letters and numbers, or percent-encode them |
-| `WARNING: no DATABASE_URL set` | Add `DATABASE_URL` under **Environment**. Until then data is lost on each deploy |
+| `DATABASE_URL is not set` then `Exited with status 1` | Render → your service → **Environment**: add `DATABASE_URL` (the Supabase Session pooler string). Check the name is exact and the value isn't empty |
+| `Cannot find module './src/...'` | A file is missing from GitHub, usually because files were uploaded one by one and lost their folders. Compare GitHub with the zip: `src/` needs `db.js`, `env.js`, `ringcentral.js`; `scripts/` needs `user.js`, `restore.js`, `smoke-test.js`; `public/` needs `app.js`, `index.html` |
 | Site says *"Can't reach the database right now"* | The Supabase project is paused or restarting. Open it in the Supabase dashboard (**Restore project** if paused). CallDesk reconnects by itself |
 | `remaining connection slots are reserved` / `too many clients` | Another app is using the same Supabase project heavily. Lower `DATABASE_POOL_MAX` (e.g. `3`) |
 | `Wrong username or password` for the admin | The admin is created only once. If `ADMIN_PASSWORD` was changed later, use the reset steps above |
@@ -313,5 +314,5 @@ Render → **Environment**. Saving triggers a redeploy.
 | `src/db.js` | Connects to Supabase when `DATABASE_URL` is set (SSL, reconnects after dropped connections), creates and updates the tables, and locks Supabase's public API out of them. Without `DATABASE_URL` it uses a local file, for your computer |
 | `server.js` | Reads `PORT` from Render, serves `/healthz` (also checks the database), shuts down cleanly on deploys |
 | `scripts/restore.js` | `npm run restore`: loads a backup into Supabase or a local database |
-| `scripts/smoke-test.js` | `npm test`: 77 end-to-end checks to run before each deploy |
+| `scripts/smoke-test.js` | `npm test`: 78 end-to-end checks to run before each deploy |
 | `.node-version`, `package-lock.json` | Pin Node.js 20 and exact dependency versions for `npm ci` |

@@ -36,10 +36,13 @@ const NEXT = ["Send quotation", "Meeting booked", "Call back", "Deal closed", "N
 const OBJ = ["Price too high", "Has a supplier", "No need now", "Needs approval", "Budget later", "Other"];
 const cls = s => ({"Connected": "b-b", "Hot": "b-o", "Warm": "b-b", "Deal closed": "b-g", "Meeting booked": "b-g", "Send quotation": "b-b", "Call back": "b-o", "Not interested": "b-r", "Wrong number": "b-r", "Not answered": "b-o", "Busy": "b-o", "Switched off": "b-o", "Call back later": "b-o"}[s] || "");
 const CLOSED = c => c.next === "Deal closed" || c.next === "Not interested" || c.last?.s === "Wrong number";
+const PRI = c => c.priority ? `<span class="pri-ic" title="High priority" aria-label="High priority">${ic("star")}</span>` : "";
+const starBtn = c => `<button type="button" class="star" data-star="${esc(c.id)}" aria-pressed="${!!c.priority}">${ic("star")}${c.priority ? "High priority" : "Mark high priority"}</button>`;
+const byPri = (a, b) => (b.priority ? 1 : 0) - (a.priority ? 1 : 0);
 const statusOf = c => !c.attempts ? "New" : c.last.s === "Connected" ? (c.next || "Connected") : c.last.s;
 
 /* ---------- state ---------- */
-let me = null, page = "", target = 40;
+let me = null, page = "", target = 40, features = {}, unmatched = [], rcExts = null;
 let mine = [], myFiles = [], mineLoaded = false;
 let team = [], tdata = {}, teamLoaded = false, sel = "", users = [];
 let ui = {filter: "all", q: "", fsel: "", shown: 100, period: "week", mfilter: "all", mq: ""};
@@ -89,6 +92,7 @@ function feed(all, n) {
 /* ---------- contacts table ---------- */
 const FILTERS = [
   ["all", "All", () => true],
+  ["pri", "High priority", c => c.priority && !CLOSED(c)],
   ["todo", "Not called", c => !c.attempts],
   ["due", "Follow-up due", c => c.followUp && c.followUp <= today() && !CLOSED(c)],
   ["noans", "No answer", c => c.last && NOCONN.includes(c.last.s) && !CLOSED(c)],
@@ -100,14 +104,14 @@ function filtered(list, f, q, file) {
   const fn = FILTERS.find(x => x[0] === f)[2], qq = q.trim().toLowerCase();
   let r = (file ? list.filter(c => c.file === file) : list).filter(fn);
   if (qq) r = r.filter(c => [c.name, c.company, c.phone, c.city, c.last?.n, c.last?.req].join(" ").toLowerCase().includes(qq));
-  return r.sort((a, b) => f === "due" ? (a.followUp || "").localeCompare(b.followUp || "") : (f === "todo" || f === "all") ? ((a.file || "").localeCompare(b.file || "") || (a.row || 0) - (b.row || 0)) : ((b.last?.at || "").localeCompare(a.last?.at || "")));
+  return r.sort((a, b) => byPri(a, b) || (f === "due" ? (a.followUp || "").localeCompare(b.followUp || "") : (f === "todo" || f === "all") ? ((a.file || "").localeCompare(b.file || "") || (a.row || 0) - (b.row || 0)) : ((b.last?.at || "").localeCompare(a.last?.at || ""))));
 }
 function table(rows, uid) {
   if (!rows.length) return `<div class="empty">No contacts match.</div>`;
   const t = today();
   return `<table><thead><tr><th>Person</th><th class="hide-m">Phone</th><th>Status</th><th class="hide-m">Interest</th><th class="hide-m">Last update</th><th>Follow-up</th></tr></thead><tbody>${rows.slice(0, ui.shown).map(c => {
     const s = statusOf(c), fu = c.followUp && !CLOSED(c) ? c.followUp : "";
-    return `<tr data-id="${esc(c.id)}" data-uid="${esc(uid)}"><td><div class="pn"><div class="av">${esc(initials(c.name))}</div><div><b>${esc(c.name || "No name")}</b><small>${esc(c.company || c.city || "")}</small></div></div></td>
+    return `<tr data-id="${esc(c.id)}" data-uid="${esc(uid)}"><td><div class="pn"><div class="av">${esc(initials(c.name))}</div><div><b>${esc(c.name || "No name")}${PRI(c)}</b><small>${esc(c.company || c.city || "")}</small></div></div></td>
     <td class="hide-m nowrap">${esc(c.phone || "")}</td><td><span class="badge ${cls(s)}">${esc(s)}</span></td>
     <td class="hide-m">${c.interest && !CLOSED(c) ? `<span class="badge ${cls(c.interest)}">${esc(c.interest)}</span>` : ""}</td>
     <td class="hide-m"><div class="clip">${c.last ? esc(c.last.n || c.last.req || "") || `<span class="mute">${fmtTime(c.last.at)}</span>` : ""}</div></td>
@@ -120,7 +124,7 @@ function showGate(which) {
   $("#loginForm").hidden = false;
   setTimeout(() => $("#lEmail").focus(), 30);
 }
-function signedOut() { clearInterval(poll); me = null; closeLayer(); closeModal(); mine = []; myFiles = []; team = []; tdata = {}; mineLoaded = teamLoaded = false; showGate("login"); }
+function signedOut() { clearInterval(poll); me = null; $("#lEmail").value = ""; $("#lPass").value = ""; $("#lMsg").textContent = ""; closeLayer(); closeModal(); mine = []; myFiles = []; team = []; tdata = {}; mineLoaded = teamLoaded = false; showGate("login"); }
 $("#loginForm").addEventListener("submit", async e => {
   e.preventDefault(); $("#lMsg").textContent = "";
   const b = e.submitter || $("#loginForm button"); b.disabled = true;
@@ -141,6 +145,7 @@ async function enter(user) {
   $("#s-login").hidden = true; $("#s-app").hidden = false;
   $("#meName").textContent = me.name; $("#meAv").textContent = initials(me.name); const roleTxt = () => $("#meRole").textContent = me.role === "manager" ? "Admin" : LBL.one; roleTxt();
   api("/settings").then(s => { applySettings(s); roleTxt(); renderNav(); if (page) PAGES[page].mount(); }).catch(() => {});
+  api("/features").then(f => { features = f; if (page) PAGES[page].mount(); }).catch(() => {});
   go(me.role === "manager" ? "team" : "home");
   await refresh();
   clearInterval(poll);
@@ -149,7 +154,7 @@ async function enter(user) {
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && me) refresh(); });
 async function refresh() {
   try {
-    if (isIntern()) { const [c, f] = await Promise.all([api("/contacts"), api("/files")]); mine = c.contacts; myFiles = f.files; mineLoaded = true; }
+    if (isIntern()) { const [c, f, u] = await Promise.all([api("/contacts"), api("/files"), api("/rc/unmatched").catch(() => ({calls: []}))]); mine = c.contacts; myFiles = f.files; unmatched = u.calls; mineLoaded = true; }
     else {
       const d = await api("/team"); team = d.interns; tdata = {};
       for (const t of team) tdata[t.id] = {contacts: [], files: []};
@@ -181,9 +186,10 @@ const PAGES = {};
 /* =============== INTERN =============== */
 function queue() {
   const t = today();
-  const due = mine.filter(c => !CLOSED(c) && c.followUp && c.followUp <= t).sort((a, b) => a.followUp.localeCompare(b.followUp));
-  const fresh = mine.filter(c => !c.attempts).sort((a, b) => (a.file || "").localeCompare(b.file || "") || (a.row || 0) - (b.row || 0));
-  return {due, fresh, ids: [...due, ...fresh].map(c => c.id)};
+  const due = mine.filter(c => !CLOSED(c) && c.followUp && c.followUp <= t).sort((a, b) => byPri(a, b) || a.followUp.localeCompare(b.followUp));
+  const fresh = mine.filter(c => !c.attempts).sort((a, b) => byPri(a, b) || (a.file || "").localeCompare(b.file || "") || (a.row || 0) - (b.row || 0));
+  const ids = [...due, ...fresh];
+  return {due, fresh, pri: ids.filter(c => c.priority).length, ids: [...ids.filter(c => c.priority), ...ids.filter(c => !c.priority)].map(c => c.id)};
 }
 const greet = () => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening"; };
 PAGES.home = {
@@ -196,17 +202,18 @@ PAGES.home = {
       <div class="card"><div class="hero"><div class="ring"><svg viewBox="0 0 150 150"><circle cx="75" cy="75" r="62" stroke="var(--n)" stroke-width="12" fill="none"/><circle cx="75" cy="75" r="62" stroke="var(--sky)" stroke-width="12" fill="none" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - done)}"/></svg><div class="c"><b>${S.today}</b><span>of ${target} calls</span></div></div>
         <div><h3 style="font-size:20px;margin:0">${S.today >= target ? "Target reached. Great work today." : S.today ? `${target - S.today} more calls to hit today's target` : "Let's make the first call"}</h3>
         <div class="stats3"><div><b>${S.todayConn}</b><span>connected today</span></div><div><b>${S.hot}</b><span>hot leads</span></div><div><b style="${S.overdue ? "color:var(--oi)" : ""}">${S.dueToday}</b><span>follow-ups due</span></div></div></div></div></div>
-      <div class="card queue"><h3>Your call queue</h3><div class="big">${Q.ids.length}</div><div class="qs"><span><i style="background:var(--org)"></i>${Q.due.length} follow-ups due</span><span><i style="background:var(--sky)"></i>${Q.fresh.length} not called yet</span></div>
+      <div class="card queue"><h3>Your call queue</h3><div class="big">${Q.ids.length}</div><div class="qs">${Q.pri ? `<span><i style="background:var(--oi)"></i>${Q.pri} high priority first</span>` : ""}<span><i style="background:var(--org)"></i>${Q.due.length} follow-ups due</span><span><i style="background:var(--sky)"></i>${Q.fresh.length} not called yet</span></div>
         <button class="btn pri lg" style="width:100%" data-start ${Q.ids.length ? "" : "disabled"}>${ic("phone")} ${Q.ids.length ? "Start calling" : "Queue is clear"}</button></div></div>
-      <div class="grid g2"><div class="card"><h3>Follow-ups due</h3>${dueList.length ? `<div class="rowlist">${dueList.map(c => `<div class="r" data-id="${esc(c.id)}" data-uid="${esc(me.id)}"><div class="av" style="width:34px;height:34px;font-size:12px;background:var(--o);color:var(--oi)">${esc(initials(c.name))}</div><div class="t"><b>${esc(c.name)}</b><small>${esc(c.company || "")}${c.last?.n ? " · " + esc(c.last.n.slice(0, 70)) : ""}</small></div><span class="due">${c.followUp < today() ? "Overdue" : "Today"}</span></div>`).join("")}</div>${Q.due.length > 6 ? `<button class="link" data-go2="contacts" data-f="due">See all ${Q.due.length}</button>` : ""}` : `<p class="mute" style="margin:0">Nothing due. You're on top of it.</p>`}</div>
-      <div class="card"><h3>Today's calls</h3>${feed(S.all.filter(h => ymd(new Date(h.at)) === today()), 6)}</div></div>`;
+      <div class="grid g2"><div class="card"><h3>Follow-ups due</h3>${dueList.length ? `<div class="rowlist">${dueList.map(c => `<div class="r" data-id="${esc(c.id)}" data-uid="${esc(me.id)}"><div class="av" style="width:34px;height:34px;font-size:12px;background:var(--o);color:var(--oi)">${esc(initials(c.name))}</div><div class="t"><b>${esc(c.name)}${PRI(c)}</b><small>${esc(c.company || "")}${c.last?.n ? " · " + esc(c.last.n.slice(0, 70)) : ""}</small></div><span class="due">${c.followUp < today() ? "Overdue" : "Today"}</span></div>`).join("")}</div>${Q.due.length > 6 ? `<button class="link" data-go2="contacts" data-f="due">See all ${Q.due.length}</button>` : ""}` : `<p class="mute" style="margin:0">Nothing due. You're on top of it.</p>`}</div>
+      <div class="card"><h3>Today's calls</h3>${feed(S.all.filter(h => ymd(new Date(h.at)) === today()), 6)}</div></div>
+      ${unmatched.length ? `<div class="card" style="margin-top:16px"><h3>${ic("mic")} Recorded calls not matched to a contact</h3><p class="mute" style="margin:-6px 0 10px;font-size:14px">The number didn't match anyone in your contacts. Attach each one to the right person.</p><div class="rowlist">${unmatched.slice(0, 8).map(u => `<div class="r" style="cursor:default"><div class="t"><b>${esc(u.name || u.number || "Unknown number")}</b><small>${esc(u.number || "")} · ${mmss(u.dur)} · ${fmtTime(u.at)}${u.summary ? " · " + esc(u.summary.slice(0, 90)) : ""}</small></div><button class="btn alt sm" data-assign="${esc(u.id)}">Attach</button></div>`).join("")}</div></div>` : ""}`;
   }
 };
 PAGES.contacts = {
   mount() {
     $("#view").innerHTML = `<div class="ph"><div><h1>Contacts</h1><p id="csub"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn alt" href="/api/export" download>${ic("down")} Export</a><button class="btn alt" data-go2="import">${ic("up")} Import</button></div></div>
       <div class="chips" id="cf" style="margin-bottom:12px"></div>
-      <div class="tools"><input class="in" id="cq" type="search" placeholder="Search name, company, phone or notes" value="${esc(ui.q)}" aria-label="Search"><select class="in" id="cfile" style="flex:0 1 220px" aria-label="File"></select></div>
+      <div class="tools"><input class="in" id="cq" type="search" placeholder="Search name, company, phone or notes" value="${esc(ui.q)}" aria-label="Search"><select class="in" id="cfile" style="flex:0 1 220px" aria-label="Campaign"></select></div>
       <div class="tbl" id="ct"></div>`;
     $("#cq").oninput = e => { ui.q = e.target.value; ui.shown = 100; this.update(); };
     $("#cfile").onchange = e => { ui.fsel = e.target.value; this.update(); };
@@ -217,7 +224,7 @@ PAGES.contacts = {
     const scope = ui.fsel ? mine.filter(c => c.file === ui.fsel) : mine;
     $("#csub").textContent = mine.length ? `${mine.length} people · ${mine.filter(c => c.attempts).length} contacted` : "No contacts yet";
     $("#cf").innerHTML = FILTERS.map(([k, l, fn]) => `<button class="chip" data-f="${k}" aria-pressed="${ui.filter === k}">${l}<b>${scope.filter(fn).length}</b></button>`).join("");
-    $("#cfile").innerHTML = `<option value="">All files</option>` + myFiles.map(f => `<option value="${esc(f.id)}" ${f.id === ui.fsel ? "selected" : ""}>${esc(f.name)}</option>`).join("");
+    $("#cfile").innerHTML = `<option value="">All campaigns</option>` + myFiles.map(f => `<option value="${esc(f.id)}" ${f.id === ui.fsel ? "selected" : ""}>${esc(f.campaign || f.name)}</option>`).join("");
     $("#ct").innerHTML = !mineLoaded ? `<div class="empty">Loading…</div>` : !mine.length ? `<div class="empty">No contacts yet. <button class="link" data-go2="import">Import a file</button></div>` : table(filtered(mine, ui.filter, ui.q, ui.fsel), me.id);
   }
 };
@@ -240,7 +247,7 @@ PAGES.import = {
   mount() { $("#view").innerHTML = `<div class="ph"><div><h1>Import contacts</h1><p>Add people from an Excel or CSV file. Your existing contacts stay as they are.</p></div></div><div id="ib"></div>`; this.render(); },
   update() { if (imp.step === 1) this.files(); },
   steps() { const s = imp.step; return `<div class="steps">${["Upload file", "Match columns", "Done"].map((l, i) => `<div class="step ${s === i + 1 ? "on" : s > i + 1 ? "ok" : ""}"><i>${s > i + 1 ? "✓" : i + 1}</i>${l}</div>`).join("")}</div>`; },
-  files() { const el = $("#flist"); if (!el) return; el.innerHTML = myFiles.length ? `<div class="card" style="margin-top:16px"><h3>Imported files</h3><div class="flist">${myFiles.map(f => { const cs = mine.filter(c => c.file === f.id), d = cs.filter(c => c.attempts).length; return `<div class="f"><span class="mute">${ic("file")}</span><div class="t"><b>${esc(f.name)}</b><div class="mute" style="font-size:13px">${cs.length} people · ${d} contacted · added ${fmtTime(f.at)}</div><div class="prog" style="margin-top:6px;max-width:320px"><i style="width:${cs.length ? d / cs.length * 100 : 0}%"></i></div></div><button class="link danger" data-del="${esc(f.id)}">Remove</button></div>`; }).join("")}</div></div>` : ""; },
+  files() { const el = $("#flist"); if (!el) return; el.innerHTML = myFiles.length ? `<div class="card" style="margin-top:16px"><h3>Imported files</h3><div class="flist">${myFiles.map(f => { const cs = mine.filter(c => c.file === f.id), d = cs.filter(c => c.attempts).length; return `<div class="f"><span class="mute">${ic("file")}</span><div class="t"><b>${esc(f.campaign || f.name)}</b><div class="mute" style="font-size:13px">${f.campaign && f.campaign !== f.name ? esc(f.name) + " · " : ""}${cs.length} people · ${d} contacted · added ${fmtTime(f.at)}</div><div class="prog" style="margin-top:6px;max-width:320px"><i style="width:${cs.length ? d / cs.length * 100 : 0}%"></i></div></div><button class="link" data-camp="${esc(f.id)}">Rename</button><button class="link danger" data-del="${esc(f.id)}">Remove</button></div>`; }).join("")}</div></div>` : ""; },
   render() {
     const b = $("#ib"); if (!b) return;
     if (imp.step === 1) {
@@ -255,11 +262,13 @@ PAGES.import = {
       const p = imp.p, sel = (k, req) => `<select class="in" data-m="${k}"><option value="">${req ? "Choose a column" : "Not in this file"}</option>${p.hs.map(h => `<option ${p.map[k] === h ? "selected" : ""}>${esc(h)}</option>`).join("")}</select>`;
       b.innerHTML = this.steps() + `<div class="card"><div style="display:flex;gap:12px;align-items:center;margin-bottom:18px"><span class="mute">${ic("file")}</span><div><b>${esc(p.file)}</b><div class="mute" style="font-size:13px">${p.rows.length} people found</div></div><button class="link" style="margin-left:auto" data-restart>Use a different file</button></div>
         <h3 style="margin-bottom:4px">Which column is which?</h3><p class="mute" style="margin:0 0 14px">We've guessed from your column headings. Change any that are wrong.</p>
-        <div class="fields"><label>Person's name <small>required</small>${sel("name", 1)}</label><label>Phone number <small>to call from</small>${sel("phone")}</label><label>Company${sel("company")}</label><label>City / area${sel("city")}</label></div>
+        <label class="fl" style="max-width:460px">Campaign name <small>shown on every contact from this file and in the exported list</small><input class="in" id="campIn" maxlength="120" value="${esc(p.campaign)}" placeholder="e.g. Diwali offer · Pune retailers"></label>
+        <div class="fields"><label>Person's name <small>required</small>${sel("name", 1)}</label><label>Phone number <small>to call from</small>${sel("phone")}</label><label>Company${sel("company")}</label><label>City / area${sel("city")}</label><label>High priority <small>rows that say high, yes or 1</small>${sel("priority")}</label></div>
         <p class="mute" style="font-size:13.5px;margin:0 0 18px">Every other column (${p.hs.length - Object.values(p.map).filter(Boolean).length}) is kept and shown on each person's page.</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn pri lg" data-imp ${p.map.name ? "" : "disabled"}>Import ${p.rows.length} people</button><button class="btn alt lg" data-restart>Cancel</button></div>
         <p class="msg" id="imsg" role="status"></p></div>`;
-      b.querySelectorAll("[data-m]").forEach(s => s.onchange = () => { p.map[s.dataset.m] = s.value; this.render(); });
+      b.querySelectorAll("[data-m]").forEach(s => s.onchange = () => { p.campaign = $("#campIn").value; p.map[s.dataset.m] = s.value; this.render(); });
+      $("#campIn").oninput = e => p.campaign = e.target.value;
     } else {
       b.innerHTML = this.steps() + `<div class="card" style="text-align:center;padding:44px 24px"><div class="ok-ic">${ic("check")}</div><h2 style="font-size:24px">${imp.done} people added</h2><p class="mute">They're in your contacts and in today's call queue.</p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px"><button class="btn pri lg" data-start>${ic("phone")} Start calling</button><button class="btn alt lg" data-go2="contacts" data-f="todo">View contacts</button><button class="btn alt lg" data-restart>Import another</button></div></div>`;
@@ -272,7 +281,8 @@ PAGES.import = {
       const rows = X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval: "", raw: false}).filter(r => Object.values(r).some(v => String(v).trim()));
       if (!rows.length) { $("#rmsg").innerHTML = `<span class="danger">That file's first sheet is empty.</span>`; return; }
       const hs = Object.keys(rows[0]).filter(h => !/^__EMPTY/.test(h));
-      imp = {step: 2, p: {file: f.name.replace(/\.[^.]+$/, ""), rows, hs, map: {name: guess(hs, /name|customer|client|person|lead|contact/, /company|business|firm|shop|file|no\.?|number|phone/) || "", phone: guess(hs, /phone|mobile|mob|contact no|number|whatsapp|cell|tel/), company: guess(hs, /company|business|firm|organi|shop|store|brand/), city: guess(hs, /city|location|area|town|place|district|state/)}}};
+      const base = f.name.replace(/\.[^.]+$/, "");
+      imp = {step: 2, p: {file: base, campaign: base, rows, hs, map: {priority: guess(hs, /priority|important|vip|urgent/), name: guess(hs, /name|customer|client|person|lead|contact/, /company|business|firm|shop|file|no\.?|number|phone/) || "", phone: guess(hs, /phone|mobile|mob|contact no|number|whatsapp|cell|tel/), company: guess(hs, /company|business|firm|organi|shop|store|brand/), city: guess(hs, /city|location|area|town|place|district|state/)}}};
       this.render();
     } catch (e) { $("#rmsg").innerHTML = `<span class="danger">Couldn't read that file. Save it as .xlsx or .csv and try again.</span>`; }
   },
@@ -280,8 +290,8 @@ PAGES.import = {
     const p = imp.p, m = p.map, used = Object.values(m).filter(Boolean);
     document.querySelectorAll("#ib button").forEach(b => b.disabled = true); $("#imsg").textContent = `Importing ${p.rows.length} people…`;
     const rows = p.rows.map(r => { const extra = {}; for (const h of p.hs) { if (used.includes(h)) continue; const v = String(r[h] ?? "").trim(); if (v) extra[h] = v; }
-      const g = k => m[k] ? String(r[m[k]] ?? "").trim() : ""; return {name: g("name"), company: g("company"), phone: g("phone"), city: g("city"), extra}; });
-    try { const r = await api("/files", {method: "POST", body: {name: p.file, rows}}); imp = {step: 3, done: r.added}; await refresh(); if (page === "import") this.render(); }
+      const g = k => m[k] ? String(r[m[k]] ?? "").trim() : ""; return {name: g("name"), company: g("company"), phone: g("phone"), city: g("city"), priority: /^(high|yes|y|1|true|urgent|important|vip|p1|top|★)\b/i.test(g("priority")), extra}; });
+    try { const r = await api("/files", {method: "POST", body: {name: p.file, campaign: ($("#campIn")?.value ?? p.campaign).trim() || p.file, rows}}); imp = {step: 3, done: r.added}; await refresh(); if (page === "import") this.render(); }
     catch (e) { $("#imsg").innerHTML = `<span class="danger">${esc(e.message)}</span>`; document.querySelectorAll("#ib button").forEach(b => b.disabled = false); }
   }
 };
@@ -332,9 +342,28 @@ async function saveCall(c) {
 
 /* ---- contact panel ---- */
 const contactHead = c => `${esc([c.company, c.city].filter(Boolean).join(" · ")) || "&nbsp;"}${c.phone ? `<br><a class="callbtn" href="tel:${esc(telOf(c.phone))}">${ic("phone")} ${esc(c.phone)}</a>` : ""}`;
+const mmss = n => `${Math.floor((n || 0) / 60)}:${String(Math.round(n || 0) % 60).padStart(2, "0")}`;
+function recBlock(r) {
+  const head = `<div class="rech">${ic("mic")}<b>Call recording</b><span class="mute">${mmss(r.dur)} · ${r.dir === "Inbound" ? "incoming" : "outgoing"} · ${fmtTime(r.at)}</span></div>`;
+  let body = "";
+  if (r.status === "pending") body = `<p class="mute">Transcribing… the transcript and AI summary appear a few minutes after the call.</p>`;
+  else if (r.status === "error") body = `<p class="danger">Couldn't transcribe this call${r.error ? ": " + esc(r.error) : ""}.</p>`;
+  else if (r.status === "skipped") body = `<p class="mute">Not transcribed${r.error ? ": " + esc(r.error.toLowerCase()) : ""}.</p>`;
+  else if (r.summary) {
+    const a = r.ai || {};
+    body = `<div class="aisum"><div class="ait">AI summary${a.interest && a.interest !== "Unclear" ? ` <span class="badge ${cls(a.interest)}">${esc(a.interest)}</span>` : ""}</div><p>${esc(r.summary)}</p>${a.next_step ? `<p><b>Next step:</b> ${esc(a.next_step)}</p>` : ""}${(a.key_points || []).length ? `<ul>${a.key_points.map(k => `<li>${esc(k)}</li>`).join("")}</ul>` : ""}</div>`;
+  }
+  return `<div class="rec" data-rec="${esc(r.id)}">${head}${body}<div class="recb"><button class="btn alt sm" data-play="${esc(r.id)}">${ic("play")} Play recording</button>${r.status === "done" && r.summary ? `<button class="btn alt sm" data-tx="${esc(r.id)}">Show transcript</button>` : ""}</div><div class="recx" id="recx-${esc(r.id)}"></div></div>`;
+}
 function history(c) {
-  const h = (c.calls || []).slice().reverse();
-  return h.length ? `<ul class="hist">${h.map(x => `<li><div><span class="badge ${cls(x.s)}">${esc(x.s)}</span> ${x.i ? `<span class="badge ${cls(x.i)}">${esc(x.i)}</span>` : ""} ${x.x ? `<span class="badge ${cls(x.x)}">${esc(x.x)}</span>` : ""}</div><div class="t">${fmtTime(x.at)}${x.w ? " · spoke to " + esc(x.w.toLowerCase()) : ""}${x.f ? " · follow up " + fmtDay(x.f) : ""}</div>${x.req || x.v ? `<p>Needs ${esc(x.req || "–")}${x.v ? " · " + inr(x.v) : ""}</p>` : ""}${x.obj ? `<p>Holding back: ${esc(x.obj)}</p>` : ""}${x.n ? `<p>${esc(x.n)}</p>` : ""}</li>`).join("")}</ul>` : `<p class="mute" style="margin:0">No calls yet.</p>`;
+  const recs = c.recs || [];
+  const byCall = new Map(recs.filter(r => r.callId).map(r => [r.callId, r]));
+  const items = (c.calls || []).map(x => ({at: x.at, call: x, rec: byCall.get(x.id)}))
+    .concat(recs.filter(r => !r.callId || !(c.calls || []).some(x => x.id === r.callId)).map(r => ({at: r.at, rec: r})))
+    .sort((a, b) => b.at.localeCompare(a.at));
+  if (!items.length) return `<p class="mute" style="margin:0">No calls yet.</p>`;
+  return `<ul class="hist">${items.map(({call: x, rec}) => x ? `<li><div><span class="badge ${cls(x.s)}">${esc(x.s)}</span> ${x.i ? `<span class="badge ${cls(x.i)}">${esc(x.i)}</span>` : ""} ${x.x ? `<span class="badge ${cls(x.x)}">${esc(x.x)}</span>` : ""}</div><div class="t">${fmtTime(x.at)}${x.w ? " · spoke to " + esc(x.w.toLowerCase()) : ""}${x.f ? " · follow up " + fmtDay(x.f) : ""}</div>${x.req || x.v ? `<p>Needs ${esc(x.req || "–")}${x.v ? " · " + inr(x.v) : ""}</p>` : ""}${x.obj ? `<p>Holding back: ${esc(x.obj)}</p>` : ""}${x.n ? `<p><span class="mute">Notes:</span> ${esc(x.n)}</p>` : ""}${rec ? recBlock(rec) : ""}</li>`
+    : `<li class="li-rec">${recBlock(rec)}${isIntern() && drawer && !drawer.ro ? `<p class="mute" style="font-size:13px;margin:6px 0 0">Not logged yet. Log the call above and this recording attaches to it.</p>` : ""}</li>`).join("")}</ul>`;
 }
 function extras(c) { const ex = Object.entries(c.extra || {}); return ex.length ? `<details style="margin-top:16px"><summary>More details from the file (${ex.length})</summary><dl class="kv" style="margin-top:8px">${ex.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl></details>` : ""; }
 function openDrawer(uid, id) { cm = null; drawer = {uid, id, ro: !(isIntern() && uid === me.id)}; resetForm(); renderLayer(); }
@@ -343,13 +372,14 @@ function renderLayer(quiet) {
   if (drawer) {
     const c = listOf(drawer.uid).find(x => x.id === drawer.id);
     if (!c) { closeLayer(); return; }
-    $("#layer").innerHTML = `<div class="shade" data-close></div><aside class="drawer" role="dialog" aria-modal="true" aria-label="${esc(c.name)}"><div class="dh"><div class="av" style="width:46px;height:46px;font-size:16px">${esc(initials(c.name))}</div><div class="t"><h2>${esc(c.name || "No name")}</h2><div class="mute" style="font-size:14px">${contactHead(c)}</div></div><button class="btn alt sm" data-close aria-label="Close">${ic("x")}</button></div>
+    $("#layer").innerHTML = `<div class="shade" data-close></div><aside class="drawer" role="dialog" aria-modal="true" aria-label="${esc(c.name)}"><div class="dh"><div class="av" style="width:46px;height:46px;font-size:16px">${esc(initials(c.name))}</div><div class="t"><h2>${esc(c.name || "No name")}</h2><div class="mute" style="font-size:14px">${contactHead(c)}</div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">${starBtn(c)}${campOf(c) ? `<span class="badge">${esc(campOf(c))}</span>` : ""}</div></div><button class="btn alt sm" data-close aria-label="Close">${ic("x")}</button></div>
       <div class="dbd">${drawer.ro ? "" : `<div class="card" style="margin-bottom:18px"><h3>Log a call</h3><div id="formHost">${formHTML("Save call")}</div></div>`}<h3 style="font-size:16px;margin:4px 0 12px">Call history</h3>${history(c)}${extras(c)}${drawer.ro ? "" : `<div style="border-top:1px solid var(--line);margin-top:24px;padding-top:16px"><button class="link danger" data-delcontact>Delete this person</button><span class="mute" style="font-size:13px"> · removes them and their call history</span></div>`}</div></aside>`;
     if (!quiet) setTimeout(() => $("#layer [data-close].btn")?.focus(), 30);
   } else if (cm) renderCM();
 }
 function refreshLayer() {
   const a = document.activeElement; if (a && $("#layer").contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return;
+  if ($("#layer audio") || [...document.querySelectorAll("#layer .recx")].some(x => x.innerHTML)) return;
   if (drawer) { grab(); renderLayer(true); }
 }
 document.addEventListener("click", async e => {
@@ -368,6 +398,19 @@ document.addEventListener("click", async e => {
   if (e.target.closest("[data-skip]")) { resetForm(); cm.i++; renderCM(); }
   if (e.target.closest("[data-prev]")) { resetForm(); cm.i = Math.max(0, cm.i - 1); renderCM(); }
 });
+document.addEventListener("click", async e => {
+  const pl = e.target.closest("[data-play]");
+  if (pl) { const id = pl.dataset.play; pl.outerHTML = `<audio controls autoplay preload="auto" src="/api/rc/calls/${encodeURIComponent(id)}/audio" style="width:100%;max-width:420px"></audio>`; return; }
+  const tx = e.target.closest("[data-tx]");
+  if (tx) {
+    const box = document.getElementById("recx-" + tx.dataset.tx); if (!box) return;
+    if (box.innerHTML) { box.innerHTML = ""; tx.textContent = "Show transcript"; return; }
+    tx.disabled = true; tx.textContent = "Loading…";
+    try { const r = await api("/rc/calls/" + encodeURIComponent(tx.dataset.tx)); box.innerHTML = `<div class="tx">${r.transcript ? esc(r.transcript) : "<span class=mute>No speech found.</span>"}</div><p class="mute" style="font-size:12.5px;margin:6px 0 0">Automatic transcript${r.language ? " · " + esc(r.language) : ""}${r.sttBy ? " · by " + esc(r.sttBy) : ""}. Speakers aren't labelled and some words may be wrong.</p>`; tx.textContent = "Hide transcript"; }
+    catch (err) { tx.textContent = "Show transcript"; toast(err.message); }
+    tx.disabled = false;
+  }
+});
 document.addEventListener("keydown", e => { if (e.key === "Escape") { if ($("#modalBox").innerHTML) closeModal(); else if (drawer || cm) closeLayer(); } });
 
 /* ---- call mode ---- */
@@ -383,7 +426,8 @@ function renderCM() {
   $("#layer").innerHTML = `<div class="cm" role="dialog" aria-modal="true" aria-label="Calling ${esc(c.name)}"><div class="cmh"><button class="btn sm" data-close aria-label="Exit">${ic("x")}</button><div class="t"><b>Calling · ${cm.i + 1} of ${cm.ids.length}</b><div class="prog"><i style="width:${cm.i / cm.ids.length * 100}%;background:var(--sky)"></i></div></div><button class="btn sm" data-prev ${cm.i ? "" : "disabled"} aria-label="Previous">${ic("left")}</button><button class="btn sm" data-skip>Skip ${ic("right")}</button></div>
     <div class="cmb"><div class="cmg">
       <div><div class="card">${isDue ? `<span class="badge b-o" style="margin-bottom:10px">Follow-up ${c.followUp < today() ? "overdue" : "due today"}</span>` : `<span class="badge" style="margin-bottom:10px">New contact</span>`}
-        <div class="who">${esc(c.name || "No name")}</div><div class="mute" style="font-size:16px;margin-top:4px">${esc([c.company, c.city].filter(Boolean).join(" · "))}</div>
+         <span style="margin-left:6px">${starBtn(c)}</span>
+        <div class="who">${esc(c.name || "No name")}</div><div class="mute" style="font-size:16px;margin-top:4px">${esc([c.company, c.city].filter(Boolean).join(" · "))}</div>${campOf(c) ? `<div class="mute" style="font-size:13.5px;margin-top:4px">Campaign: ${esc(campOf(c))}</div>` : ""}
         ${c.phone ? `<a class="bigphone" href="tel:${esc(telOf(c.phone))}">${ic("phone")} ${esc(c.phone)}</a>` : `<p class="mute">No phone number in the file.</p>`}
         ${c.last ? `<div style="font-size:13.5px;font-weight:600;margin:6px 0 10px">Last time</div>${history({calls: (c.calls || []).slice(-2)})}` : ""}${extras(c)}</div></div>
       <div class="card"><h3>Log this call</h3><div id="formHost">${formHTML("Save & next")}</div></div>
@@ -408,6 +452,34 @@ function accountDialog() {
       toast("Account updated"); if (page) PAGES[page].mount();
     });
 }
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-assign]"); if (!b) return;
+  const u = unmatched.find(x => x.id === b.dataset.assign); if (!u) return;
+  const opts = mine.slice().sort((a, b) => (a.name || "").localeCompare(b.name || "")).map(c => `<option value="${esc(c.id)}">${esc(c.name || "No name")}${c.company ? " · " + esc(c.company) : ""}${c.phone ? " · " + esc(c.phone) : ""}</option>`).join("");
+  modal("Attach recording to a contact", `<p class="mute" style="margin:0 0 14px">Call with ${esc(u.number || "unknown number")} · ${mmss(u.dur)} · ${fmtTime(u.at)}</p><label class="fl">Search<input class="in" id="asq" placeholder="Name, company or phone" autocomplete="off"></label><label class="fl">Contact<select class="in" name="contactId" id="assel" size="6">${opts}</select></label>`,
+    async fd => { if (!fd.get("contactId")) throw new Error("Choose a contact."); await api("/rc/calls/" + encodeURIComponent(u.id) + "/assign", {method: "POST", body: {contactId: fd.get("contactId")}}); toast("Recording attached"); await refresh(); }, "Attach");
+  $("#asq").addEventListener("input", ev => { const q = ev.target.value.toLowerCase(); for (const o of $("#assel").options) o.hidden = q && !o.textContent.toLowerCase().includes(q); });
+});
+
+/* ---- campaigns + priority ---- */
+function campOf(c) { const fs = c.owner === me?.id ? myFiles : (tdata[c.owner]?.files || []); const f = fs.find(x => x.id === c.file); return f ? (f.campaign || f.name) : ""; }
+function putContact(c) { const L = c.owner === me?.id ? mine : tdata[c.owner]?.contacts; if (!L) return; const i = L.findIndex(x => x.id === c.id); if (i >= 0) L[i] = c; }
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-star]");
+  if (b) {
+    const id = b.dataset.star, c = (drawer ? listOf(drawer.uid) : mine).find(x => x.id === id); if (!c) return;
+    b.disabled = true;
+    try { const r = await api("/contacts/" + encodeURIComponent(id), {method: "PATCH", body: {priority: !c.priority}}); putContact(r.contact); toast(r.contact.priority ? "Marked high priority" : "Priority removed"); if (cm) renderCM(); else if (drawer) renderLayer(true); update(); }
+    catch (err) { toast(err.message); b.disabled = false; }
+  }
+  const cp = e.target.closest("[data-camp]");
+  if (cp) {
+    const f = myFiles.find(x => x.id === cp.dataset.camp); if (!f) return;
+    modal("Rename campaign", `<p class="mute" style="margin:0 0 14px">File: ${esc(f.name)} · ${f.count} people</p><label class="fl">Campaign name<input class="in" name="campaign" maxlength="120" value="${esc(f.campaign || f.name)}"></label>`,
+      async fd => { const r = await api("/files/" + encodeURIComponent(f.id), {method: "PATCH", body: {campaign: String(fd.get("campaign") || "").trim()}}); f.campaign = r.campaign; toast("Campaign renamed"); PAGES[page]?.update?.(); });
+  }
+});
 
 /* =============== MANAGER =============== */
 const noTeam = () => `<div class="card" style="text-align:center;padding:44px 24px"><div class="drop" style="border:0;background:none;padding:0"><div class="ico">${ic("team")}</div></div><h2 style="font-size:22px">No ${lm()} yet</h2><p class="mute" style="max-width:460px;margin:8px auto 18px">Create an account for each ${l1()}. They sign in with that username and password and import their contact file.</p><button class="btn pri lg" data-adduser>${ic("plus")} Add ${l1()}</button></div>`;
@@ -448,12 +520,31 @@ PAGES.interns = {
     $("#selSub").textContent = `${t.username || t.email} · ${d.contacts.length} contacts from ${d.files.length} file${d.files.length === 1 ? "" : "s"} · active ${ago(t.lastActive)}`;
     const S = stats(d.contacts, periodStart(ui.period));
     $("#ib2").innerHTML = kpiBlock(S) + `<div class="grid g2" style="margin-bottom:16px"><div class="card"><h3>Calls per day</h3>${daysChart(S.all)}</div><div class="card"><h3>Lead quality</h3>${quality(d.contacts)}</div></div>
-      <div class="grid g2" style="margin-bottom:16px"><div class="card"><h3>Latest updates</h3>${feed(S.calls, 12)}</div><div><div class="card" style="margin-bottom:16px"><h3>Why leads say no</h3>${objections(S.calls)}</div><div class="card"><h3>Files</h3>${d.files.length ? d.files.map(f => { const cs = d.contacts.filter(c => c.file === f.id), n = cs.filter(c => c.attempts).length; return `<div style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(f.name)}</b><span class="mute">${n}/${cs.length}</span></div><div class="prog" style="margin-top:6px"><i style="width:${cs.length ? n / cs.length * 100 : 0}%"></i></div></div>`; }).join("") : `<p class="mute" style="margin:0">No files yet.</p>`}</div></div></div>`;
+      <div class="grid g2" style="margin-bottom:16px"><div class="card"><h3>Latest updates</h3>${feed(S.calls, 12)}</div><div><div class="card" style="margin-bottom:16px"><h3>Why leads say no</h3>${objections(S.calls)}</div><div class="card"><h3>Campaigns</h3>${d.files.length ? d.files.map(f => { const cs = d.contacts.filter(c => c.file === f.id), n = cs.filter(c => c.attempts).length; return `<div style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(f.campaign || f.name)}</b><span class="mute">${n}/${cs.length}</span></div><div class="prog" style="margin-top:6px"><i style="width:${cs.length ? n / cs.length * 100 : 0}%"></i></div></div>`; }).join("") : `<p class="mute" style="margin:0">No files yet.</p>`}</div></div></div>`;
     $("#mf").innerHTML = FILTERS.map(([k, l, fn]) => `<button class="chip" data-f="${k}" aria-pressed="${ui.mfilter === k}">${l}<b>${d.contacts.filter(fn).length}</b></button>`).join("");
     $("#mt").innerHTML = d.contacts.length ? table(filtered(d.contacts, ui.mfilter, ui.mq, ""), sel) : `<div class="empty">This person hasn't imported any contacts yet.</div>`;
   }
 };
 document.addEventListener("click", e => { if (e.target.closest("[data-go3]")) { sel = ""; go("interns"); } });
+
+/* ---- RingCentral admin panel ---- */
+async function loadRc() {
+  const el = $("#rcBody"); if (!el) return;
+  let st; try { st = await api("/rc/status"); } catch (e) { el.textContent = e.message; return; }
+  if (!st.connected) { el.innerHTML = `<p style="margin:0 0 8px">Not connected. Add <code>RC_CLIENT_ID</code>, <code>RC_CLIENT_SECRET</code> and <code>RC_JWT</code> (and <code>GROQ_API_KEY</code> for transcripts) to the server settings and restart. See the README.</p>`; return; }
+  const c = st.counts || {};
+  el.innerHTML = `<div class="stats3" style="margin:0 0 12px"><div><b>${c.done || 0}</b><span>transcribed</span></div><div><b>${c.pending || 0}</b><span>waiting</span></div><div><b style="${c.error ? "color:var(--ri)" : ""}">${c.error || 0}</b><span>failed</span></div></div>
+    <p style="margin:0 0 6px;color:var(--ink)"><span class="dot" style="background:${st.lastError ? "var(--org)" : "var(--gi)"}"></span>${st.running ? "Syncing now…" : `Last checked ${st.lastRun ? ago(st.lastRun) : "never"}; checks every ${st.pollMinutes} min`}</p>
+    ${st.lastError ? `<p class="danger" style="margin:0 0 6px;font-size:14px">${esc(st.lastError)}</p>` : ""}
+    ${st.ai ? `<div style="margin:0 0 12px;font-size:13.5px;display:grid;gap:6px">${st.providers.map(p => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="badge ${p.role === "main" ? "b-b" : ""}">${p.role === "main" ? "Main" : "Backup"}</span><b>${esc(p.name)}</b><span class="mute">${p.transcribed} transcribed</span>${p.limitedUntil ? `<span class="badge b-o">free limit reached, back ${fmtTime(p.limitedUntil).replace(/^Today, /, "at ")}</span>` : ""}</div>`).join("")}
+      ${st.providers.length < 2 ? `<p class="mute" style="margin:2px 0 0">No backup set. Add CF_ACCOUNT_ID and CF_API_TOKEN for a free Cloudflare backup.</p>` : ""}</div>` : `<p style="margin:0 0 12px;font-size:13.5px" class="danger">No AI key set, so recordings are linked but not transcribed. Add GROQ_API_KEY.</p>`}
+    <p style="margin:0 0 12px;font-size:13.5px" class="mute">Calls under ${st.minSeconds}s are skipped.</p>
+    ${st.noUser ? `<p style="margin:0 0 12px;font-size:13.5px">${st.noUser} recording${st.noUser > 1 ? "s" : ""} from RingCentral users not linked to anyone in CallDesk. Set each person's extension on the <button class="link" data-go2="users" style="padding:0;min-height:0">Users</button> page.</p>` : ""}
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn alt sm" id="rcSync">${ic("sync")} Check now</button>${c.error ? `<button class="btn alt sm" id="rcRetry">Retry failed</button>` : ""}</div>
+    ${st.errors.length ? `<details style="margin-top:10px"><summary>Recent errors</summary><ul style="font-size:13px;padding-left:18px">${st.errors.map(e => `<li>${fmtTime(e.start_time)}: ${esc(e.error || "")}</li>`).join("")}</ul></details>` : ""}`;
+  $("#rcSync").onclick = async () => { try { await api("/rc/sync", {method: "POST", body: {}}); toast("Checking RingCentral…"); setTimeout(loadRc, 4000); } catch (e) { toast(e.message); } };
+  if ($("#rcRetry")) $("#rcRetry").onclick = async () => { const r = await api("/rc/retry", {method: "POST", body: {}}); toast(`${r.requeued} queued again`); loadRc(); };
+}
 
 /* ---- settings + people ---- */
 async function loadUsers() { try { users = (await api("/users")).users; } catch (e) {} if (page === "users") PAGES.users.update(); }
@@ -473,24 +564,37 @@ PAGES.settings = {
         <label class="fl">Plural <small>e.g. Salespeople</small><input class="in" id="lbm" maxlength="30" value="${Lm()}"></label>
         <label class="fl">Daily call target <small>each person's home screen shows progress toward this</small><input class="in" id="tg" type="number" min="1" max="500" value="${target}" style="width:140px"></label>
         <button class="btn pri" id="tgs">Save settings</button><p class="msg" id="tgm"></p></div>
-      <div><div class="card" style="margin-bottom:16px"><h3>Backup</h3><p class="mute" style="margin:-6px 0 14px">Download a full copy of the database (users, contacts, calls). Keep it somewhere safe.</p><a class="btn alt" href="/api/backup" download>${ic("down")} Download backup</a></div>
+      <div><div class="card" style="margin-bottom:16px" id="rcCard"><h3>${ic("mic")} RingCentral recordings</h3><div id="rcBody" class="mute">Loading…</div></div>
+      <div class="card" style="margin-bottom:16px"><h3>Backup</h3><p class="mute" style="margin:-6px 0 14px">Download a full copy of your data (users, contacts, calls, transcripts) as one file. Keep it somewhere safe. To load it back, see "Backups" in the README.</p><a class="btn alt" href="/api/backup" download>${ic("down")} Download backup</a></div>
       <div class="card"><h3>What ${lm()} log on each call</h3><ul style="margin:0;padding-left:20px;line-height:1.8"><li><b>How the call went</b>: connected, no answer, busy, switched off, call back later, wrong number</li><li><b>Who they spoke to</b>: decision maker or staff</li><li><b>Interest</b>: hot, warm or cold</li><li><b>Next step</b>: quotation, meeting, call back, deal closed, not interested</li><li><b>Need and expected value</b>, which add up to the pipeline</li><li><b>What's holding them back</b> and <b>notes</b></li><li><b>Follow-up date</b></li></ul></div></div></div>`;
+    loadRc();
     $("#tgs").onclick = async () => { try { const s = await api("/settings", {method: "PUT", body: {target: $("#tg").value, roleLabel: $("#lb1").value, roleLabelPlural: $("#lbm").value}}); applySettings(s); $("#meRole").textContent = "Admin"; renderNav(); this.mount(); toast("Settings saved"); } catch (e) { $("#tgm").textContent = e.message; } };
   }
 };
+function extSelect(u) {
+  if (rcExts === null) return `<span class="mute">Loading…</span>`;
+  if (!rcExts.length) return `<span class="mute">${esc(u.rcExtensionId || "–")}</span>`;
+  return `<select class="in" data-ext="${esc(u.id)}" style="min-height:36px;padding:5px 8px;font-size:14px;width:auto;max-width:220px"><option value="">Not linked</option>${rcExts.map(e => `<option value="${esc(e.id)}" ${e.id === u.rcExtensionId ? "selected" : ""}>${esc(e.extensionNumber)} · ${esc(e.name)}</option>`).join("")}</select>`;
+}
+document.addEventListener("change", async e => {
+  const sel = e.target.closest("[data-ext]"); if (!sel) return;
+  try { await api("/users/" + sel.dataset.ext + "/rc-extension", {method: "PUT", body: {extensionId: sel.value}}); toast(sel.value ? "Extension linked. Past recordings will be matched." : "Extension unlinked"); loadUsers(); }
+  catch (err) { toast(err.message); }
+});
 PAGES.users = {
   mount() {
     $("#view").innerHTML = `<div class="ph"><div><h1>Users</h1><p>Everyone who can sign in to CallDesk.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn alt" data-adduser="admin">${ic("plus")} Add admin</button><button class="btn pri" data-adduser="salesperson">${ic("plus")} Add ${l1()}</button></div></div>
       <div class="kpis" id="ucount"></div><div class="tbl" id="people"><div class="empty">Loading…</div></div>
-      <p class="mute" style="font-size:13.5px;margin-top:14px"><b>Switch off</b> blocks sign-in but keeps their contacts and calls. <b>Remove</b> deletes the user and all their data.</p>`;
+      ${features.ringcentral ? `<p class="mute" style="font-size:13.5px;margin-top:14px"><b>RingCentral extension</b> links each person's RingCentral calls to them. It's filled in automatically when their username matches their RingCentral email.</p>` : ""}<p class="mute" style="font-size:13.5px;margin-top:14px"><b>Switch off</b> blocks sign-in but keeps their contacts and calls. <b>Remove</b> deletes the user and all their data.</p>`;
     this.update(); loadUsers();
+    if (features.ringcentral && rcExts === null) api("/rc/extensions").then(r => { rcExts = r.extensions; this.update(); }).catch(() => { rcExts = []; this.update(); });
   },
   update() {
     const el = $("#people"); if (!el) return;
     const adm = users.filter(u => u.role === "manager"), sp = users.filter(u => u.role !== "manager");
     $("#ucount").innerHTML = kpi("Admins", adm.length) + kpi(Lm(), sp.length, `${sp.filter(u => u.active).length} active`) + kpi("Switched off", users.filter(u => !u.active).length);
     if (!users.length) { el.innerHTML = `<div class="empty">Loading…</div>`; return; }
-    el.innerHTML = `<table class="utbl"><thead><tr><th>Name</th><th class="hide-m">Username</th><th>Role</th><th class="hide-m">Last active</th><th></th></tr></thead><tbody>${users.map(u => `<tr data-user="${esc(u.id)}" style="cursor:default"><td><div class="pn"><div class="av">${esc(initials(u.name))}</div><div><b>${esc(u.name)}${u.id === me.id ? " (you)" : ""}</b>${u.active ? "" : `<small>Switched off</small>`}</div></div></td><td class="hide-m">${esc(u.username || u.email)}</td><td><span class="badge ${u.role === "manager" ? "b-b" : ""}">${u.role === "manager" ? "Admin" : L1()}</span></td><td class="hide-m mute">${ago(u.lastActive)}</td>
+    el.innerHTML = `<table class="utbl"><thead><tr><th>Name</th><th class="hide-m">Username</th><th>Role</th><th class="hide-m">Last active</th>${features.ringcentral ? `<th>RingCentral extension</th>` : ""}<th></th></tr></thead><tbody>${users.map(u => `<tr data-user="${esc(u.id)}" style="cursor:default"><td><div class="pn"><div class="av">${esc(initials(u.name))}</div><div><b>${esc(u.name)}${u.id === me.id ? " (you)" : ""}</b>${u.active ? "" : `<small>Switched off</small>`}</div></div></td><td class="hide-m">${esc(u.username || u.email)}</td><td><span class="badge ${u.role === "manager" ? "b-b" : ""}">${u.role === "manager" ? "Admin" : L1()}</span></td><td class="hide-m mute">${ago(u.lastActive)}</td>${features.ringcentral ? `<td>${extSelect(u)}</td>` : ""}
       <td style="text-align:right">${u.id === me.id ? "" : `<button class="link" data-ua="name">Edit name</button><button class="link" data-ua="pw">Reset password</button><button class="link" data-ua="toggle">${u.active ? "Switch off" : "Switch on"}</button><button class="link danger" data-ua="del">Remove</button>`}</td></tr>`).join("")}</tbody></table>`;
   }
 };

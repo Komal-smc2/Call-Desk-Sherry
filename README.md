@@ -97,7 +97,7 @@ To try the whole flow:
 | Use a different port | Set `PORT=4000` in `.env`, then open http://localhost:4000 |
 | List users / reset a password | `npm run user -- list` · `npm run user -- password meera 'NewPass123'` |
 | Start completely fresh (deletes all data) | Stop the app, delete the `data` folder, `npm start` |
-| Check everything works (about 10 seconds) | `npm test`. It runs 77 checks on a throwaway copy and never touches your data, not even Supabase if `DATABASE_URL` is set |
+| Check everything works (about 10 seconds) | `npm test`. It runs 78 checks on a throwaway copy and never touches your data, not even Supabase if `DATABASE_URL` is set |
 
 With `DATABASE_URL` empty, all your data is in the `data` folder (`data/calldesk.db`).
 

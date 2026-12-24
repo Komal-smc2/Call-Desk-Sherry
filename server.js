@@ -5,6 +5,12 @@ require("./src/env");
 const express = require("express");
 const cookieParser = require("cookie-parser");
 const bcrypt = require("bcryptjs");
+// On Render, refuse to start without Supabase, so data never goes to a file Render deletes
+if (process.env.RENDER === "true" && !process.env.DATABASE_URL && process.env.ALLOW_LOCAL_DB !== "true") {
+  console.error("DATABASE_URL is not set. On Render, CallDesk needs your Supabase connection string, or it would keep data in a file that Render deletes on every deploy.\n" +
+    "Fix: Render > your service > Environment > add DATABASE_URL = Supabase \"Session pooler\" connection string (port 5432), then Save and deploy. See DEPLOY.md, Step 2.");
+  process.exit(1);
+}
 const db = require("./src/db");
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -399,9 +405,7 @@ let server;
     process.exit(1);
   }
   console.log(`Database: ${db.kind === "postgres" ? "PostgreSQL at " + db.where : "local file " + db.where}`);
-  if (ON_RENDER && db.kind === "sqlite") {
-    console.warn("WARNING: no DATABASE_URL set, so data is in a local file that Render deletes on every deploy or restart. Add your Supabase DATABASE_URL (see DEPLOY.md).");
-  }
+  if (ON_RENDER && db.kind === "sqlite") console.warn("WARNING: ALLOW_LOCAL_DB=true, so data is in a local file that Render deletes on every deploy or restart.");
   await seedAdmin();
   rc.start();
   // clear expired sessions once an hour
