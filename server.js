@@ -151,6 +151,21 @@ app.put("/api/settings", auth, managerOnly, h(async (req, res) => {
 }));
 
 /* ---------- contacts ---------- */
+// a past date-time sent by the browser: ISO, not in the future (5 min grace for clock drift), not before 2000
+function pastTime(v) {
+  if (typeof v !== "string" || v.length > 40) return "";
+  const t = Date.parse(v);
+  if (!Number.isFinite(t) || t > Date.now() + 5 * 60e3 || t < Date.UTC(2000, 0, 1)) return "";
+  return new Date(Math.min(t, Date.now())).toISOString();
+}
+const APP_TZ = (() => { const z = process.env.APP_TIMEZONE || "Asia/Kolkata"; try { new Intl.DateTimeFormat("en-IN", { timeZone: z }); return z; } catch (e) { return "Asia/Kolkata"; } })();
+// "28 Dec 2026, 12:04 pm" in the team's time zone; a date-only entry (midnight) shows just the date
+function fmtWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso), hm = new Intl.DateTimeFormat("en-GB", { timeZone: APP_TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(d);
+  return new Intl.DateTimeFormat("en-IN", { timeZone: APP_TZ, day: "numeric", month: "short", year: "numeric", ...(hm === "00:00" ? {} : { hour: "numeric", minute: "2-digit" }) }).format(d);
+}
+
 async function loadContacts(userIds, onlyId) {
   if (!userIds.length) return [];
   const ph = userIds.map(() => "?").join(",");
@@ -171,7 +186,8 @@ function shapeContact(r, calls) {
   try { extra = JSON.parse(r.extra || "{}"); } catch (e) {}
   return { id: r.id, owner: r.user_id, file: r.file_id, row: r.row, name: r.name, company: r.company, phone: r.phone, city: r.city, extra,
     priority: !!r.priority, attempts: r.attempts, interest: r.interest, next: r.next, followUp: r.follow_up, value: r.value, objection: r.objection,
-    createdAt: r.created_at, calls, last: calls[calls.length - 1] || null };
+    createdAt: r.created_at, calls, last: calls[calls.length - 1] || null, calledBefore: r.last_called_at || "",
+    lastCallAt: [calls.length ? calls[calls.length - 1].at : "", r.last_called_at || ""].sort().pop() };
 }
 async function loadFiles(userIds) {
   if (!userIds.length) return [];
@@ -201,11 +217,11 @@ app.post("/api/files", auth, h(async (req, res) => {
   const values = rows.map((r, i) => {
     const extra = {};
     if (r && typeof r.extra === "object") for (const [k, v] of Object.entries(r.extra).slice(0, 60)) { const val = str(v, 500); if (val) extra[str(k, 80)] = val; }
-    return [id(), req.user.id, fid, i, str(r?.name, 200), str(r?.company, 200), str(r?.phone, 60), str(r?.city, 120), JSON.stringify(extra), r?.priority === true ? 1 : 0, t];
+    return [id(), req.user.id, fid, i, str(r?.name, 200), str(r?.company, 200), str(r?.phone, 60), str(r?.city, 120), JSON.stringify(extra), r?.priority === true ? 1 : 0, pastTime(r?.lastCalled), t];
   });
   await db.tx(async tx => {
     await tx.run("INSERT INTO files (id,user_id,name,campaign,count,created_at) VALUES (?,?,?,?,?,?)", [fid, req.user.id, name, campaign, rows.length, t]);
-    await db.insertMany("contacts", ["id", "user_id", "file_id", "row", "name", "company", "phone", "city", "extra", "priority", "created_at"], values, tx);
+    await db.insertMany("contacts", ["id", "user_id", "file_id", "row", "name", "company", "phone", "city", "extra", "priority", "last_called_at", "created_at"], values, tx);
   });
   res.json({ file: { id: fid, name, campaign, count: rows.length, at: t }, added: rows.length });
 }));
@@ -261,12 +277,22 @@ app.post("/api/contacts/:id/calls", auth, h(async (req, res) => {
     req: conn ? str(b.req, 300) : "", v: conn ? Math.max(0, Math.min(1e12, Number(b.v) || 0)) : 0,
     obj: conn ? oneOf(b.obj, OBJ) : "", n: str(b.n, 2000), f: !final && isDate(b.f) ? b.f : "", at: now(),
   };
+  // a call that happened earlier: the salesperson picks its date and time
+  if (b.at != null && b.at !== "") {
+    const at = pastTime(b.at);
+    if (!at) return res.status(400).json({ error: "Pick a date and time that isn't in the future." });
+    call.at = at;
+  }
+  const latest = await db.get("SELECT MAX(at) AS at FROM calls WHERE contact_id = ?", [c.id]);
+  // an older call goes into the history, but doesn't replace what the newest call says about follow-up and interest
+  const isLatest = !latest?.at || call.at >= latest.at;
   await db.tx(async tx => {
     await tx.run("INSERT INTO calls (id,contact_id,user_id,s,w,i,x,req,v,obj,n,f,at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
       [call.id, call.contact_id, call.user_id, call.s, call.w, call.i, call.x, call.req, call.v, call.obj, call.n, call.f, call.at]);
     // attempts is counted by the database, so two quick saves can't overwrite each other's count
-    await tx.run("UPDATE contacts SET attempts = attempts + 1, follow_up = ?, interest = ?, next = ?, value = ?, objection = ? WHERE id = ?",
+    if (isLatest) await tx.run("UPDATE contacts SET attempts = attempts + 1, follow_up = ?, interest = ?, next = ?, value = ?, objection = ? WHERE id = ?",
       [call.f, call.i || c.interest, call.x || (s === "Wrong number" ? "" : c.next), call.v || c.value, call.obj || c.objection, c.id]);
+    else await tx.run("UPDATE contacts SET attempts = attempts + 1 WHERE id = ?", [c.id]);
   });
   if (rc) await rc.onCallLogged(call).catch(e => console.error("[ringcentral] link after call:", e.message));
   res.json({ contact: (await loadContacts([req.user.id], c.id))[0] });
@@ -328,8 +354,8 @@ app.get("/api/export", auth, h(async (req, res) => {
   const lines = [head.join(",")];
   for (const c of await loadContacts([uid])) {
     const l = c.last;
-    const status = !c.attempts ? "Not called" : l.s === "Connected" ? (c.next || "Connected") : l.s;
-    lines.push([campaignOf.get(c.file) || "", c.priority ? "High" : "", c.name, c.company, c.phone, c.city, status, c.interest, c.next, c.value || "", c.followUp, c.attempts, l ? l.at : "", l ? l.n : "", owner.name].map(cell).join(","));
+    const status = !c.attempts ? (c.calledBefore ? "Called before" : "Not called") : l.s === "Connected" ? (c.next || "Connected") : l.s;
+    lines.push([campaignOf.get(c.file) || "", c.priority ? "High" : "", c.name, c.company, c.phone, c.city, status, c.interest, c.next, c.value || "", c.followUp, c.attempts, fmtWhen(c.lastCallAt), l ? l.n : "", owner.name].map(cell).join(","));
   }
   const fname = `calldesk-${owner.name.replace(/[^\w]+/g, "-").toLowerCase()}-${new Date().toISOString().slice(0, 10)}.csv`;
   res.set("Content-Type", "text/csv; charset=utf-8");

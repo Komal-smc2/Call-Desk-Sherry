@@ -105,8 +105,8 @@ const stopServer = () => new Promise(res => { if (!server || server.exitCode !==
   console.log("\nImport and calls");
   r = await riya("POST", "/api/files", { name: "Dec leads", campaign: "Diwali offer", rows: [
     { name: "Rahul Mehta", company: "Mehta Traders", phone: "+91 98220 10000", city: "Pune", priority: true, extra: { GST: "27AAB" } },
-    { name: "=HYPERLINK(\"http://evil\")", company: "Formula Co", phone: "98220-10001" },
-    { name: "<img src=x onerror=alert(1)>", company: "Script Co", phone: "1" }] });
+    { name: "=HYPERLINK(\"http://evil\")", company: "Formula Co", phone: "98220-10001", lastCalled: "2099-01-01T10:00:00.000Z" },
+    { name: "<img src=x onerror=alert(1)>", company: "Script Co", phone: "1", lastCalled: "2026-11-20T06:34:00.000Z" }] });
   ok(r.status === 200 && r.json?.added === 3, "salesperson imports 3 contacts");
   r = await riya("GET", "/api/contacts"); const contacts = r.json?.contacts || [];
   ok(contacts.length === 3 && contacts[0].extra?.GST === "27AAB", "contacts listed with extra columns kept");
@@ -120,6 +120,18 @@ const stopServer = () => new Promise(res => { if (!server || server.exitCode !==
   r = await admin("PATCH", `/api/contacts/${formula.id}`, { priority: false }); ok(r.status === 200 && r.json.contact.priority === false, "admin can change a salesperson's priorities");
   r = await arjun("PATCH", `/api/files/${rahul.file}`, { campaign: "Hijack" }); ok(r.status === 404, "another salesperson can't rename Riya's campaign");
   r = await riya("PATCH", `/api/files/${rahul.file}`, { campaign: "Diwali offer · Pune" }); ok(r.status === 200, "salesperson renames her campaign");
+  const script = contacts.find(c => c.company === "Script Co");
+  ok(script.calledBefore === "2026-11-20T06:34:00.000Z" && script.lastCallAt === script.calledBefore && script.attempts === 0, "last-called date from the import is kept and shown as the last call");
+  ok(formula.calledBefore === "", "a last-called date in the future is ignored");
+  r = await riya("POST", `/api/contacts/${script.id}/calls`, { s: "Connected", x: "Call back", f: "2030-03-01" });
+  const newest = r.json.contact.lastCallAt;
+  ok(r.status === 200 && newest > script.calledBefore, "a new call becomes the last call");
+  const earlier = new Date(Date.now() - 3 * 864e5).toISOString();
+  r = await riya("POST", `/api/contacts/${script.id}/calls`, { s: "Not answered", f: "2030-01-01", at: earlier });
+  ok(r.status === 200 && r.json.contact.calls[0].at === earlier && r.json.contact.calls.length === 2, "salesperson logs an earlier call at the date and time she picks");
+  ok(r.json.contact.lastCallAt === newest && r.json.contact.followUp === "2030-03-01" && r.json.contact.attempts === 2, "an earlier call goes into the history without changing the newest call's follow-up");
+  r = await riya("POST", `/api/contacts/${script.id}/calls`, { s: "Busy", at: new Date(Date.now() + 864e5).toISOString() }); ok(r.status === 400, "a call time in the future is refused");
+  r = await riya("POST", `/api/contacts/${script.id}/calls`, { s: "Busy", at: "yesterday-ish" }); ok(r.status === 400, "a call time that isn't a date is refused");
   r = await riya("POST", `/api/contacts/${rahul.id}/calls`, { s: "Teleported" }); ok(r.status === 400, "unknown call status refused");
   r = await riya("POST", `/api/contacts/${rahul.id}/calls`, { s: "Connected", w: "Decision maker", i: "Hot", x: "Send quotation", req: "200 units", v: 45000, n: "Wants price list", f: "2030-01-15" });
   ok(r.status === 200 && r.json?.contact?.attempts === 1 && r.json.contact.interest === "Hot" && r.json.contact.value === 45000, "salesperson logs a call (interest, value saved)");
@@ -135,6 +147,7 @@ const stopServer = () => new Promise(res => { if (!server || server.exitCode !==
   ok(r.status === 200 && /text\/csv/.test(r.headers.get("content-type")), "CSV export downloads");
   ok(r.text.includes("'=HYPERLINK") && !/(^|,)=HYPERLINK/m.test(r.text), "spreadsheet formulas in names are neutralised in the CSV");
   { const ln = r.text.replace(/^\uFEFF/, "").split("\r\n"); ok(ln[0].startsWith("Campaign,Priority,Name") && ln.some(l => l.startsWith("Diwali offer · Pune,High,Rahul Mehta")), "CSV has campaign and priority columns"); }
+  ok(/"\d{1,2} [A-Z][a-z]{2} 20\d\d, \d{1,2}:\d{2}\s?[ap]m"/i.test(r.text) && !/,20\d\d-\d\d-\d\dT/.test(r.text), "CSV shows the last call as a readable date and time");
   const scriptCo = contacts.find(c => c.company === "Script Co");
   r = await riya("DELETE", `/api/contacts/${scriptCo.id}`); ok(r.status === 200, "salesperson deletes her own contact");
   r = await riya("GET", "/api/files"); ok(r.json.files[0].count === 2, "file count updated after delete");

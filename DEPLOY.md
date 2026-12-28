@@ -13,6 +13,26 @@ This guide puts CallDesk online at a `https://….onrender.com` address (or your
 
 **Tip:** try CallDesk on your computer first ([README → Run it on your computer](README.md#run-it-on-your-computer)). It takes 5 minutes, and you can even point it at your Supabase database to check the connection before deploying.
 
+## Updating your live CallDesk to this version
+
+**What's new:** every contact shows its last call date and time; calls made earlier can be logged with **When was this call? → Earlier**; an imported file can carry a "Last called on" column; the CSV shows the last call as a readable date and time (India time).
+
+**Files that changed (8):** `server.js`, `src/db.js`, `public/app.js`, `public/index.html`, `scripts/smoke-test.js`, `README.md`, `DEPLOY.md`, `.env.example`. No new packages, no new required environment variables, nothing to change in Render or Supabase. (Optional: `APP_TIMEZONE`, default `Asia/Kolkata`, sets the time zone for dates in the CSV.)
+
+1. **Back up first:** sign in as admin → **Settings → Download backup**.
+2. **Copy the 8 files** into your project at the same paths. Keep the folders: `public/app.js`, `public/index.html`, `scripts/smoke-test.js`, `src/db.js`. On GitHub's website, open each folder (`public`, `scripts`, `src`) and use **Add file → Upload files** there, then upload the top-level files from the repo's main page.
+3. **Check on GitHub** that `public/app.js`, `src/db.js` and `scripts/smoke-test.js` show today's commit, not only the top-level files.
+4. **Optional test on your computer:** `npm test` should end with `PASSED: 86 passed, 0 failed`.
+5. **Commit / push.** Render redeploys by itself (2–4 minutes).
+6. **Check the Render logs** show `Database: PostgreSQL at ...` and `CallDesk running on port ... (Render)`. The new column (`contacts.last_called_at`) is added to Supabase automatically; existing data is untouched.
+7. **Check in the app:**
+   - Contacts list has a **Last call** column.
+   - A contact's page shows "Last call: …" or "Not called yet" under the phone number.
+   - Logging a call with **Earlier** and a past date and time puts it in the history at that time.
+   - Importing a file with a "Last called on" column shows those people as **Called before** with that date.
+
+**If something goes wrong:** Render → **Events** → previous deploy → **Rollback**. The previous version ignores the new column, so nothing in the database needs undoing.
+
 ## Costs and limits
 
 | | Free option | What you give up | Recommended |
@@ -36,7 +56,7 @@ You can add RingCentral later. Everything else works without it.
 
 On your computer, in the `calldesk` folder:
 
-- [ ] `npm install` then **`npm test`** ends with `PASSED: 78 passed, 0 failed`
+- [ ] `npm install` then **`npm test`** ends with `PASSED: 86 passed, 0 failed`
 - [ ] You've chosen a strong admin password, **not** `change-this-password`
 - [ ] `git status` doesn't list `.env` or anything in `data/` (the included `.gitignore` handles this)
 - [ ] `package-lock.json` is included (Render's `npm ci` needs it)
@@ -314,5 +334,5 @@ Render → **Environment**. Saving triggers a redeploy.
 | `src/db.js` | Connects to Supabase when `DATABASE_URL` is set (SSL, reconnects after dropped connections), creates and updates the tables, and locks Supabase's public API out of them. Without `DATABASE_URL` it uses a local file, for your computer |
 | `server.js` | Reads `PORT` from Render, serves `/healthz` (also checks the database), shuts down cleanly on deploys |
 | `scripts/restore.js` | `npm run restore`: loads a backup into Supabase or a local database |
-| `scripts/smoke-test.js` | `npm test`: 78 end-to-end checks to run before each deploy |
+| `scripts/smoke-test.js` | `npm test`: 86 end-to-end checks to run before each deploy |
 | `.node-version`, `package-lock.json` | Pin Node.js 20 and exact dependency versions for `npm ci` |

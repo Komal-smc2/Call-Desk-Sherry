@@ -2,7 +2,7 @@
 
 A sales call tracker for salespeople and admins.
 
-- **Salespeople** import their Excel/CSV contact list, call down a queue, and log each call in a few taps: how it went, who they spoke to, interest, next step, need, expected value, objection, notes and follow-up date. They can delete a contact from its page. Each imported list has a **campaign name**, and any contact can be starred **High priority**: starred people go to the top of the call queue and the contact list, and have their own filter.
+- **Salespeople** import their Excel/CSV contact list, call down a queue, and log each call in a few taps: how it went, who they spoke to, interest, next step, need, expected value, objection, notes and follow-up date. They can delete a contact from its page. Each imported list has a **campaign name**, and any contact can be starred **High priority**: starred people go to the top of the call queue and the contact list, and have their own filter. Every contact shows its **last call** date and time. A call made earlier (for example before the list was uploaded) can be logged with **When was this call? → Earlier**, and a file can carry a "Last called on" column.
 - **Admins** see a team overview and each salesperson's scorecard: calls, pick-up rate, hot leads, meetings, deals, pipeline, overdue follow-ups, a 14-day chart, objections and the full contact sheet. They can export anyone's sheet to CSV (with Campaign and Priority columns), star high-priority contacts on anyone's sheet, manage users, and rename the team label ("Salesperson" by default) to whatever you use, e.g. "Sales executive".
 - **RingCentral (optional):** each call's recording, an automatic transcript and a short AI summary appear on the contact's page, using free services. See **[RINGCENTRAL.md](RINGCENTRAL.md)**.
 
@@ -97,7 +97,7 @@ To try the whole flow:
 | Use a different port | Set `PORT=4000` in `.env`, then open http://localhost:4000 |
 | List users / reset a password | `npm run user -- list` · `npm run user -- password meera 'NewPass123'` |
 | Start completely fresh (deletes all data) | Stop the app, delete the `data` folder, `npm start` |
-| Check everything works (about 10 seconds) | `npm test`. It runs 78 checks on a throwaway copy and never touches your data, not even Supabase if `DATABASE_URL` is set |
+| Check everything works (about 10 seconds) | `npm test`. It runs 86 checks on a throwaway copy and never touches your data, not even Supabase if `DATABASE_URL` is set |
 
 With `DATABASE_URL` empty, all your data is in the `data` folder (`data/calldesk.db`).
 
@@ -214,6 +214,7 @@ Once HTTPS works, set `COOKIE_SECURE=true` in `.env` and restart.
 | `PORT` | `3000` | Port the app listens on (Render sets this itself) |
 | `COOKIE_SECURE` | `false` (`true` on Render) | Sign-in cookie only over https. Keep `false` on your computer |
 | `SESSION_DAYS` | `30` | How long people stay signed in |
+| `APP_TIMEZONE` | `Asia/Kolkata` | Time zone for the "Last call" date and time in the CSV download. The app screens always use each person's own device time |
 
 **RingCentral + AI** (all optional; details in [RINGCENTRAL.md](RINGCENTRAL.md))
 
@@ -325,10 +326,10 @@ All routes are under `/api` and use a session cookie after sign-in.
 | POST | `/auth/login`, `/auth/logout`, `/auth/password` | all | Sign in, sign out, change password |
 | GET / PATCH | `/me` | all | Current user / change own name |
 | GET | `/contacts`, `/files` | salesperson (admin with `?intern=id`) | Contact sheet and imported files |
-| POST | `/files` | salesperson | Import `{name, campaign, rows:[{name, company, phone, city, priority, extra}]}` |
+| POST | `/files` | salesperson | Import `{name, campaign, rows:[{name, company, phone, city, priority, lastCalled, extra}]}` |
 | PATCH | `/files/:id` | owner or admin | Rename the campaign `{campaign}` |
 | DELETE | `/files/:id` | owner or admin | Remove a file with its contacts and calls |
-| POST | `/contacts/:id/calls` | salesperson | Log a call |
+| POST | `/contacts/:id/calls` | salesperson | Log a call; optional `at` (ISO date-time, not in the future) for a call made earlier |
 | PATCH | `/contacts/:id` | owner or admin | Mark or unmark high priority `{priority: true/false}` |
 | DELETE | `/contacts/:id` | owner or admin | Delete one person and their calls |
 | GET | `/team` | admin | All salespeople with their contacts and files |

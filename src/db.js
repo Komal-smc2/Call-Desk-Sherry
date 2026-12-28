@@ -111,6 +111,7 @@ const LATER_COLUMNS = [
   ["rc_calls", "llm_provider", "TEXT"],
   ["files", "campaign", "TEXT NOT NULL DEFAULT ''"],
   ["contacts", "priority", "INTEGER NOT NULL DEFAULT 0"],
+  ["contacts", "last_called_at", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 const DATABASE_URL = String(process.env.DATABASE_URL || "").trim();
